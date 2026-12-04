@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import { Send } from 'lucide-react'
+import type { RecordingTiming } from './AudioRecorder'
 import { AudioRecorder } from './AudioRecorder'
 import { RatingAnswer } from './RatingAnswer'
 import { ParticipantAnswerReview } from './ParticipantAnswerReview'
@@ -15,6 +16,7 @@ import type { ParticipantLocale } from '../lib/participantI18n'
 import type { Answer, AudioResponse, Question } from '../types'
 
 type Props = {
+  recordingTiming?: RecordingTiming
   question: Question | null
   answer: Answer | null
   audioBusy: boolean
@@ -32,7 +34,7 @@ type Props = {
   sessionActive?: boolean
 }
 
-export function ParticipantQuestionView({ question, answer, audioBusy, audioResponse, imageUrl, orderedBusy, onSubmit, onSubmitOrdered, onSubmitAudio, locale = 'zh-TW', hotspotCredentials, sessionActive }: Props) {
+export function ParticipantQuestionView({ question, answer, audioBusy, audioResponse, imageUrl, orderedBusy, onSubmit, onSubmitOrdered, onSubmitAudio, locale = 'zh-TW', hotspotCredentials, sessionActive, recordingTiming }: Props) {
   const [textAnswer, setTextAnswer] = useState('')
   const [writtenSubmitting, setWrittenSubmitting] = useState(false)
   const [selectedOptions, setSelectedOptions] = useState<string[]>([])
@@ -101,7 +103,7 @@ export function ParticipantQuestionView({ question, answer, audioBusy, audioResp
       {question.status !== 'active' && !(markedChoice && answer) && <p className="muted">{participantText(locale, 'questionEnded')}</p>}
       {question.status === 'active' && timeUp && <p className="muted">{participantText(locale, 'answerClosed')}</p>}
       {isAudioQuestion && (
-        <AudioRecorder busy={audioBusy} locale={locale} question={question} response={audioResponse} onSubmit={onSubmitAudio} />
+        <AudioRecorder timing={recordingTiming} busy={audioBusy} locale={locale} question={question} response={audioResponse} onSubmit={onSubmitAudio} />
       )}
       {question.type === 'rating' && !answer && acceptingAnswers && <RatingAnswer english={locale === 'en'} key={question.id} onSubmit={onSubmit} />}
       {answer && markedChoice && <ParticipantAnswerReview answer={answer} question={question} locale={locale}

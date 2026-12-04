@@ -44,7 +44,8 @@ export function formatSeconds(seconds: number, locale: 'zh-TW' | 'en' = 'zh-TW')
 // question: a student who reconnects halfway through has to see the time that
 // is really left, and this is the same anchor the database checks against, so
 // the countdown and the rule that decides are one rule rather than two that drift.
-export function answerDeadline(question: Pick<Question, 'type' | 'answer_seconds' | 'started_at'>) {
+export function answerDeadline(question: Pick<Question, 'type' | 'answer_seconds' | 'started_at' | 'timing_version' | 'timing_deadline'>) {
+  if (question.timing_version === 1) return question.timing_deadline ? Date.parse(question.timing_deadline) : null
   // A spoken answer's clock starts when the student chooses to begin, so there
   // is no session-wide deadline to compute; the recorder bounds it instead.
   if (spokenTypes.has(question.type)) return null
@@ -58,7 +59,8 @@ export function answerDeadline(question: Pick<Question, 'type' | 'answer_seconds
 // recorder starts when the question reaches them rather than when it went out.
 // It is "when should the room be done", which is the question a presenter is
 // actually asking while they wait, and it tracks closely enough to answer it.
-export function presenterDeadline(question: Pick<Question, 'type' | 'prepare_seconds' | 'answer_seconds' | 'started_at'>) {
+export function presenterDeadline(question: Pick<Question, 'type' | 'prepare_seconds' | 'answer_seconds' | 'started_at' | 'timing_version'>) {
+  if (question.timing_version === 1) return null
   if (!question.started_at) return null
   const total = (question.prepare_seconds || 0) + (question.answer_seconds || 0)
   if (!total) return null

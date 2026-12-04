@@ -106,6 +106,14 @@ Deno.serve(async (req) => {
     if (question.status === 'active' && question.type !== 'board') {
       return jsonResponse({ message: '請先停止作答再執行分析。' }, 409)
     }
+    let collection: Record<string, unknown> | null = null
+    if (question.timing_version === 1) {
+      const sealed = await supabase.rpc('seal_question_collection', {
+        target_session: sessionId, target_question: questionId, allow_partial: input.allowPartial === true,
+      })
+      if (sealed.error) return jsonResponse({ message: sealed.error.message }, 409)
+      collection = sealed.data
+    }
     // An upload question collected through the file panel has no screenshot; it
     // is analysed from what the marker already wrote about each submission.
     // 電寫題 hands in the same thing — one marked image per student — and is
@@ -245,6 +253,7 @@ Deno.serve(async (req) => {
       : (answers || []).length
 
     summaryInput = {
+      ...(collection ? { collection, partial_collection: collection.partial === true } : {}),
       question_type: question.type,
       ...(question.type === 'rating' ? { rating_summary: ratingStats((answers || []).filter(answer => answer.round === question.answer_round)), rating_round: question.answer_round } : {}),
       presenter_question: question.prompt_text,

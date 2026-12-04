@@ -210,7 +210,18 @@ export type BuzzerSessionEvent = {
 
 export type SessionEvent = LotterySessionEvent | BuzzerSessionEvent
 
+export type QuestionAttempt = {
+  id: string; session_id: string; question_id: string; participant_id: string; round: number
+  starts_at: string; answer_starts_at: string; answer_deadline: string | null; upload_deadline: string | null
+  phase: 'preparing' | 'answering' | 'recording' | 'uploading' | 'submitted'
+  submitted_at: string | null; question_snapshot: Question
+}
 export type Question = {
+  timing_version?: number
+  timing_deadline?: string | null
+  force_closed_at?: string | null
+  collection_sealed_at?: string | null
+  collection_partial?: boolean
   written_grading?: boolean
   audio_ai_grading?: boolean
   repeat_root_id?: string | null

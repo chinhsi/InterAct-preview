@@ -1,5 +1,7 @@
 import { Play, RotateCcw, Send, Square } from 'lucide-react'
 import { useState } from 'react'
+import { requireSupabase } from '../lib/supabase'
+import { getPresenterToken } from '../lib/presenterAuth'
 import type { Question } from '../types'
 
 type Props = {
@@ -29,11 +31,11 @@ export function QuestionStopControl({ question, isCurrentQuestion, busy, canRepe
 
   const stoppable = isCurrentQuestion && question.status === 'active'
   const lockedHotspot = question.hotspot_live && question.status === 'stopped'
-  const resumable = isCurrentQuestion && question.status === 'stopped' && !lockedHotspot
+  const resumable = isCurrentQuestion && question.status === 'stopped' && !lockedHotspot && !question.force_closed_at && !question.collection_sealed_at
   // An older question used to be a record with no controls at all, which left
   // a class that never got to answer it with no way back — and a question left
   // 'active' behind a newer one stuck in a state nothing could reach.
-  const recallable = !isCurrentQuestion && !lockedHotspot
+  const recallable = !isCurrentQuestion && !lockedHotspot && !question.force_closed_at && !question.collection_sealed_at
   if (!stoppable && !resumable && !recallable && !(lockedHotspot && canRepeat)) return null
 
   async function run(action: () => Promise<void>) {
@@ -62,6 +64,7 @@ export function QuestionStopControl({ question, isCurrentQuestion, busy, canRepe
       {error && <span className="error question-stop-error">{error}</span>}
     </span>
   )
+  if (!stoppable && !resumable && !recallable) return repeatButton || null
 
   // Icons only. These sit in the panel heading beside the question title and
   // the status badge, and three labelled buttons there wrap onto their own
@@ -91,12 +94,19 @@ export function QuestionStopControl({ question, isCurrentQuestion, busy, canRepe
         aria-label={resumable ? '恢復作答' : '停止作答'}
         className={`question-stop-button${resumable ? ' is-resume' : ''}`}
         disabled={busy || toggling}
-        title={resumable ? '恢復作答 —— 讓學生可以再次作答' : question.hotspot_live ? '鎖定圖釘並停止作答' : '停止作答 —— 停止收答，之後仍可恢復'}
+        title={resumable ? '恢復新的開始；已開始者的原時間不重設' : question.hotspot_live ? '鎖定圖釘並停止作答' : question.timing_version === 1 ? '收題：停止新的開始，已開始者仍可完成及上傳' : '停止作答 —— 停止收答，之後仍可恢復'}
         type="button"
         onClick={() => void run(resumable ? onResume : onStop)}
       >
         {resumable ? <Play size={17} /> : <Square size={17} />}
       </button>
+      {question.timing_version === 1 && !question.force_closed_at && !question.collection_sealed_at && <button type="button" disabled={busy || toggling} className="question-stop-button" title="強制停止：取消本輪尚未提交的作答" onClick={() => {
+        if (!window.confirm('強制停止會取消尚未提交的作答與上傳。確定？')) return
+        void run(async () => {
+          const { error } = await requireSupabase().functions.invoke('presenter-action', { body: { action: 'force_stop_question', sessionId: question.session_id, questionId: question.id, presenterToken: getPresenterToken(question.session_id) } })
+          if (error) throw error
+        })
+      }}>強制停止</button>}
       {repeatButton}
       {error && <span className="error question-stop-error">{error}</span>}
     </span>

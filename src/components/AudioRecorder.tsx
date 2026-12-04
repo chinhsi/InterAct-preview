@@ -7,7 +7,10 @@ import type { AudioResponse, Question } from '../types'
 import { participantText } from '../lib/participantI18n'
 import type { ParticipantLocale } from '../lib/participantI18n'
 
+export type RecordingTiming = { startsAt: number; preparationDeadline: number; answerDeadline: number; stream: MediaStream | null }
+
 type Props = {
+  timing?: RecordingTiming
   busy: boolean
   question: Question
   response: AudioResponse | null
@@ -22,7 +25,7 @@ function formatDuration(milliseconds: number) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
 }
 
-export function AudioRecorder({ busy, question, response, onSubmit, locale = 'zh-TW' }: Props) {
+export function AudioRecorder({ busy, question, response, onSubmit, locale = 'zh-TW', timing }: Props) {
   const [recording, setRecording] = useState(false)
   const [elapsed, setElapsed] = useState(0)
   const [error, setError] = useState('')
@@ -34,6 +37,7 @@ export function AudioRecorder({ busy, question, response, onSubmit, locale = 'zh
   const cancelledRef = useRef(false)
   const generationRef = useRef(0)
   const submittingRef = useRef(false)
+  const automaticStarted = useRef(false)
   const [processing, setProcessing] = useState(false)
   const [draft, setDraft] = useState<{ file: File; durationMs: number } | null>(null)
   const [previewUrl, setPreviewUrl] = useState('')
@@ -65,26 +69,34 @@ export function AudioRecorder({ busy, question, response, onSubmit, locale = 'zh
     }
   }, [question.id])
 
-  // A spoken answer is not bounded by the session's wall clock — the upload that
-  // follows can take a while, and a server deadline would throw away recordings
-  // that were made in time. What bounds it is the recorder itself.
-  const maxDurationMs = question.answer_seconds ? question.answer_seconds * 1000 : MAX_DURATION_MS
+  // New rounds use a personal server deadline; upload has a separate allowance.
+  const maxDurationMs = Math.min(question.answer_seconds ? question.answer_seconds * 1000 : MAX_DURATION_MS, MAX_DURATION_MS)
 
   useEffect(() => {
     if (!recording) return
     const timer = window.setInterval(() => {
       const next = Date.now() - startedAtRef.current
       setElapsed(next)
-      if (next >= maxDurationMs && recorderRef.current?.state === 'recording') recorderRef.current.stop()
+      if ((next >= maxDurationMs || (timing && Date.now() >= timing.answerDeadline)) && recorderRef.current?.state === 'recording') recorderRef.current.stop()
     }, 200)
     return () => window.clearInterval(timer)
-  }, [maxDurationMs, recording])
+  }, [maxDurationMs, recording, timing])
 
   // The preparation clock starts when the student opens the question, and
   // reaching zero starts the recording rather than merely unlocking the button:
   // a challenge that then waits for another tap is not a timed challenge.
   useEffect(() => {
-    if (!question.prepare_seconds || response || question.status !== 'active') return
+    if (response || question.status !== 'active') return
+    if (timing) {
+      const tick = () => {
+        const left = Math.max(0, Math.ceil((timing.preparationDeadline - Date.now()) / 1000))
+        setPreparingLeft(left)
+        if (!left && !automaticStarted.current) { automaticStarted.current = true; setPreparingLeft(null); void startRecording() }
+      }
+      tick(); const timer = window.setInterval(tick, 250)
+      return () => window.clearInterval(timer)
+    }
+    if (!question.prepare_seconds) return
     setPreparingLeft(question.prepare_seconds)
     const startedAt = Date.now()
     const timer = window.setInterval(() => {
@@ -100,10 +112,10 @@ export function AudioRecorder({ busy, question, response, onSubmit, locale = 'zh
     // Deliberately keyed on the question alone: re-running this when the
     // recording starts would restart the countdown that just fired it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [question.id, question.prepare_seconds, question.status])
+  }, [question.id, question.prepare_seconds, question.status, timing?.preparationDeadline])
 
   async function startRecording() {
-    if (busy || processing || recording || question.status !== 'active') return
+    if (busy || processing || recording || question.status !== 'active' || (timing && Date.now() < timing.preparationDeadline)) return
     const generation = ++generationRef.current
     setError('')
     setDraft(null)
@@ -113,7 +125,9 @@ export function AudioRecorder({ busy, question, response, onSubmit, locale = 'zh
     }
     try {
       cancelledRef.current = false
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })
+      if (timing && Date.now() >= timing.answerDeadline) throw new Error('本輪錄音時間已到。')
+      const liveStream = timing?.stream?.getAudioTracks().some(track => track.readyState === 'live') ? timing.stream : null
+      const stream = liveStream || await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })
       if (generation !== generationRef.current) { stream.getTracks().forEach(track => track.stop()); return }
       streamRef.current = stream
       const preferred = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/webm'].find((type) => MediaRecorder.isTypeSupported(type))
@@ -143,8 +157,8 @@ export function AudioRecorder({ busy, question, response, onSubmit, locale = 'zh
           const wav = await recordingToWav(source)
           if (cancelledRef.current || generation !== generationRef.current) return
           const file = new File([wav], `interact-${question.id}.wav`, { type: 'audio/wav' })
-          if (!question.answer_seconds) setDraft({ file, durationMs })
-          else await onSubmit(file, durationMs)
+          setDraft({ file, durationMs })
+          if (question.answer_seconds || timing) { await onSubmit(file, durationMs); setDraft(null) }
         } catch (caught) {
           setError(caught instanceof Error ? caught.message : '錄音處理失敗，請重新錄製。')
         } finally {
@@ -155,8 +169,9 @@ export function AudioRecorder({ busy, question, response, onSubmit, locale = 'zh
       setElapsed(0)
       setRecording(true)
       recorder.start(250)
-    } catch {
-      setError('無法使用麥克風，請在瀏覽器網址列允許麥克風權限。')
+    } catch (caught) {
+      const denied = caught instanceof DOMException && ['NotAllowedError','NotFoundError','NotReadableError'].includes(caught.name)
+      setError(denied ? '無法使用麥克風，請在瀏覽器網址列允許麥克風權限。' : caught instanceof Error ? caught.message : '無法開始錄音，請重試。')
       releaseMicrophone()
     }
   }
@@ -216,7 +231,7 @@ export function AudioRecorder({ busy, question, response, onSubmit, locale = 'zh
       </p>
       {draft && (
         <section className="audio-response-card">
-          <p>{locale === 'en' ? 'Listen before submitting. This recording has not been uploaded.' : '先試聽再確認送出；這段錄音尚未上傳。'}</p>
+          <p>{locale === 'en' ? 'Listen before submitting. This recording has not been uploaded.' : '錄音已保留，請確認送出；若剛才連線中斷，可直接重試。'}</p>
           {previewUrl && <audio controls preload="metadata" src={previewUrl} />}
           <button type="button" disabled={busy || processing || question.status !== 'active'} onClick={async () => {
             if (submittingRef.current || question.status !== 'active') return
@@ -224,23 +239,23 @@ export function AudioRecorder({ busy, question, response, onSubmit, locale = 'zh
             const generation = generationRef.current
             setProcessing(true)
             setError('')
-            try { await onSubmit(draft.file, draft.durationMs) }
+            try { await onSubmit(draft.file, draft.durationMs); setDraft(null) }
             catch (caught) { setError(caught instanceof Error ? caught.message : '送出失敗，錄音已保留，請重試。') }
             finally { submittingRef.current = false; if (generation === generationRef.current) setProcessing(false) }
           }}><Send size={18} />{locale === 'en' ? 'Confirm and submit' : '確認送出'}</button>
-          <button type="button" className="ghost-button" disabled={busy || processing || question.status !== 'active'} onClick={() => void startRecording()}>
+          {!timing && <button type="button" className="ghost-button" disabled={busy || processing || question.status !== 'active'} onClick={() => void startRecording()}>
             <RotateCcw size={18} />{locale === 'en' ? 'Record again' : '重新錄製'}
-          </button>
+          </button>}
         </section>
       )}
       {preparingLeft !== null && (
         <p aria-live="off" className={`answer-countdown${preparingLeft <= 3 ? ' is-urgent' : ''}`}>
-          {participantText(locale, 'preparing')} {preparingLeft}
+          {timing && Date.now() < timing.startsAt ? '同步起跑中' : participantText(locale, 'preparing')} {timing ? Math.min(preparingLeft, question.prepare_seconds || 0) : preparingLeft}
         </p>
       )}
       <button
         className={recording ? 'recording-button active' : 'recording-button'}
-        disabled={busy || processing || Boolean(draft) || preparingLeft !== null || question.status !== 'active'}
+        disabled={busy || processing || Boolean(draft) || preparingLeft !== null || question.status !== 'active' || Boolean(timing && Date.now() < timing.preparationDeadline)}
         type="button"
         onClick={recording ? stopRecording : startRecording}
       >

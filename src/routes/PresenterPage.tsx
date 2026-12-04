@@ -18,6 +18,7 @@ import { CameraPollResult } from '../components/CameraPollResult'
 import type { DispatchRequest, GeneratedItems } from '../components/QuestionEditor'
 import type { CustomQuizSettings } from '../lib/customQuiz'
 import { QuestionHistory } from '../components/QuestionHistory'
+import { QuestionAttemptProgress } from '../components/QuestionAttemptProgress'
 import { QuestionResult } from '../components/QuestionResult'
 import { CustomQuizResult } from '../components/CustomQuizResult'
 import { SetupNotice } from '../components/SetupNotice'
@@ -1575,7 +1576,7 @@ export function PresenterPage() {
         correctAnswers,
       },
     })
-    if (error) throw error
+    if (error) throw new Error(await edgeFunctionErrorMessage(error, '無法判題，請等待學生完成作答。'))
     if (!Array.isArray(data?.correctAnswers)) throw new Error(data?.message || '答案設定失敗。')
     setQuestion({
       ...question,
@@ -1607,7 +1608,7 @@ export function PresenterPage() {
     }
   }
 
-  async function analyzeQuestion() {
+  async function analyzeQuestion(allowPartial = false) {
     if (!question) return
     const presenterToken = getPresenterToken(sessionId)
     if (!presenterToken) {
@@ -1620,7 +1621,7 @@ export function PresenterPage() {
     try {
       if (question.type === 'file_upload' || question.type === 'drawing') await gradePendingFiles(question.id)
       const { data, error } = await requireSupabase().functions.invoke('analyze-question', {
-        body: { sessionId, questionId: question.id, presenterToken },
+        body: { sessionId, questionId: question.id, presenterToken, allowPartial },
       })
       if (error) {
         const response = (error as Error & { context?: Response }).context
@@ -2276,6 +2277,7 @@ export function PresenterPage() {
           selectedQuestionId={selectedQuestionId}
           onSelect={selectQuestion}
         />
+        {question?.timing_version === 1 && <QuestionAttemptProgress question={question} />}
         {question?.type === 'camera_poll' ? <CameraPollResult question={question} /> : question?.type === 'custom_quiz' ? (
           <CustomQuizResult
             onNextRound={nextRound}

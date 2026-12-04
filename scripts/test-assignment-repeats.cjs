@@ -42,7 +42,7 @@ async function main() {
   assert.equal(total.answerCount, 1)
   const { renderToStaticMarkup } = require('react-dom/server')
   function component(file, name) {
-    const exports = {}; vm.runInNewContext(compile(fs.readFileSync(file, 'utf8')), { exports, require: name => name === '../lib/edition' ? { isPlusEdition: true } : require(name), window: {} }); return exports[name]
+    const exports = {}; vm.runInNewContext(compile(fs.readFileSync(file, 'utf8')), { exports, require: name => name === '../lib/edition' ? { isPlusEdition: true } : ['../lib/supabase','../lib/presenterAuth'].includes(name) ? {} : require(name), window: {} }); return exports[name]
   }
   const Control = component('src/components/QuestionStopControl.tsx', 'QuestionStopControl')
   const Panel = component('src/components/PresenterControlPanel.tsx', 'PresenterControlPanel')

@@ -45,3 +45,5 @@ InterAct-交接筆記.md
 
 # Local pinned package-manager entry for desktop builds
 .build-tools/
+
+.local-test/

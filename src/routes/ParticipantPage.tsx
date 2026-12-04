@@ -1,3 +1,5 @@
+import { pendingQuestion } from '../lib/pendingQuestion'
+import { StudentTimedQuestion } from '../components/StudentTimedQuestion'
 import { ParticipantGroupChoice } from '../components/ParticipantGroupChoice'
 import type { ClassroomGroupState } from '../types'
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -100,6 +102,7 @@ export function ParticipantPage() {
   const standing = useMyStanding(liveSessionId, participant?.id || null, syncLoweredHand)
   useEffect(() => () => { if (handSyncTimer.current !== null) clearTimeout(handSyncTimer.current) }, [])
   const [question, setQuestion] = useState<Question | null>(null)
+  const [heldQuestion, setHeldQuestion] = useState<Question | null>(null)
   const [answer, setAnswer] = useState<Answer | null>(null)
   const [audioResponse, setAudioResponse] = useState<AudioResponse | null>(null)
   const [audioBusy, setAudioBusy] = useState(false)
@@ -216,6 +219,7 @@ export function ParticipantPage() {
       },
     })
   }, [participant?.id, participantToken, session?.status, sessionId, syncDeviceIdentity])
+  const timedDisplayQuestion = pendingQuestion(heldQuestion, question, historyQuestions)
   const localizedSummary = locale === 'en' ? sessionSummary?.translations?.en || sessionSummary : sessionSummary
   const participantName = participant?.name || localStorage.getItem(`interact_name_${sessionId}`) || ''
 
@@ -514,7 +518,7 @@ export function ParticipantPage() {
   }, [liveHotspotId, pageVisible, participantId, loadAll])
 
   const quizWaiting = quizData?.attempt?.status === 'grading'
-    || question?.type === 'custom_quiz' && !quizData && (!quizLoadError || quizLoadRetryable)
+    || question?.type === 'custom_quiz' && !heldQuestion && !quizData && (!quizLoadError || quizLoadRetryable)
   useEffect(() => {
     if (!pageVisible || !liveSessionId || !participantToken || !quizWaiting) return
     let active = true
@@ -1224,10 +1228,10 @@ export function ParticipantPage() {
       )}
       <SharedContentPanel contents={sharedContents} locale={locale} />
       {supportingScreen && <img alt={participantText(locale, 'imageAlt')} className="participant-image" src={supportingScreen.public_url} />}
-      {screenshot && screenshot.id === question?.screenshot_id && question.share_screenshot && question.type !== 'file_upload' && question.type !== 'drawing' && question.type !== 'hotspot' && question.type !== 'board' && (
+      {!heldQuestion && question?.timing_version !== 1 && screenshot && screenshot.id === question?.screenshot_id && question.share_screenshot && question.type !== 'file_upload' && question.type !== 'drawing' && question.type !== 'hotspot' && question.type !== 'board' && (
         <img alt={participantText(locale, 'imageAlt')} className="participant-image" src={screenshot.public_url} />
       )}
-      {question?.type === 'camera_poll' ? <CameraPollResult question={question} locale={locale} /> : question?.type === 'custom_quiz' ? (quizData?.quiz.question_id === question.id ? (
+      {question?.type === 'camera_poll' && !heldQuestion ? <CameraPollResult question={question} locale={locale} /> : question?.type === 'custom_quiz' && !heldQuestion ? (quizData?.quiz.question_id === question.id ? (
         <ParticipantCustomQuiz key={question.id} question={question} data={quizData} busy={quizBusy} locale={locale}
           onRetry={retryCustomQuiz} onSubmit={submitCustomQuiz} onUploadHandwriting={uploadQuizHandwriting} />
       ) : (
@@ -1236,7 +1240,16 @@ export function ParticipantPage() {
           <p className={quizLoadError ? 'error' : 'muted'}>{quizLoadError || (locale === 'en' ? 'Preparing questions, please wait…' : '出題中，請稍候')}</p>
           {quizLoadError && <button type="button" onClick={() => void loadAll()}>{locale === 'en' ? 'Try again' : '重新載入'}</button>}
         </section>
-      )) : <ParticipantQuestionView
+      )) : timedDisplayQuestion?.timing_version === 1 && participant && participantToken &&
+        ['poll','rating','multiple_choice','true_false','short_answer','oral_response','pronunciation','hotspot','ordering','matching'].includes(timedDisplayQuestion.type) ? <StudentTimedQuestion
+          key={`${timedDisplayQuestion.id}:${timedDisplayQuestion.answer_round}`}
+          question={timedDisplayQuestion} participant={participant} participantToken={participantToken} locale={locale}
+          imageUrl={questionScreenshots[timedDisplayQuestion.screenshot_id || '']?.public_url || (timedDisplayQuestion.id === question?.id ? screenshot?.public_url : null)}
+          answer={historyAnswers.find(item => item.question_id === timedDisplayQuestion.id && item.round === timedDisplayQuestion.answer_round) || null}
+          audioResponse={timedDisplayQuestion.id === question?.id ? audioResponse : null}
+          onHold={() => setHeldQuestion(current => current || timedDisplayQuestion)}
+          onComplete={() => { setHeldQuestion(null); readCache.current.invalidate('answers'); void loadAll() }}
+        /> : <ParticipantQuestionView
         answer={answer?.question_id === question?.id && answer?.round === question?.answer_round ? answer : null}
         hotspotCredentials={participantId && participantToken ? { sessionId, participantId, participantToken } : undefined}
         sessionActive={session?.status === 'active'}

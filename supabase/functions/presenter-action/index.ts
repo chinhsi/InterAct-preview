@@ -347,6 +347,24 @@ Deno.serve(async (req) => {
 
     if (!keyRecord && !owner) return jsonResponse({ message: '講者權限驗證失敗。' }, 403)
 
+    if (action === 'resume_question' || action === 'recall_question') {
+      const { data: existing } = await supabase.from('questions').select('timing_version,force_closed_at,collection_sealed_at').eq('id', input.questionId).eq('session_id', sessionId).maybeSingle()
+      if (existing?.timing_version === 1 && (existing.force_closed_at || existing.collection_sealed_at)) return jsonResponse({ message: '本輪已封存或強制停止，請用「再做一次」開新輪次。' }, 409)
+    }
+
+    if (action === 'question_attempt_progress' || action === 'force_stop_question') {
+      if (!validUuid(input.questionId)) return jsonResponse({ message: '題目資料不正確。' }, 400)
+      if (action === 'force_stop_question') {
+        const { error } = await supabase.from('questions').update({ status: 'stopped', stopped_at: new Date().toISOString(), force_closed_at: new Date().toISOString() })
+          .eq('id', input.questionId).eq('session_id', sessionId)
+        if (error) throw error
+        return jsonResponse({ ok: true })
+      }
+      const { data, error } = await supabase.rpc('question_attempt_progress', { target_session: sessionId, target_question: input.questionId })
+      if (error) throw error
+      return jsonResponse({ progress: data })
+    }
+
     if (action === 'change_classroom_groups') {
       if (!['add', 'rename', 'remove', 'assign', 'open', 'close', 'import', 'generate'].includes(input.operation)) {
         return jsonResponse({ message: '分組操作不正確。' }, 400)
@@ -1385,6 +1403,7 @@ Deno.serve(async (req) => {
           screenshot_id: screenshotId,
           ...groupAudience,
           type,
+          timing_version: timedTypes.has(type) ? 1 : 0,
           status: writtenGrading ? 'draft' : type === 'camera_poll' ? 'stopped' : 'active',
           ...(writtenGrading ? { written_grading: true } : {}),
           title: titles[type],
@@ -1593,10 +1612,11 @@ Deno.serve(async (req) => {
         return jsonResponse({ message: '這題已經不是目前的題目，請重新派送。' }, 409)
       }
       const { data: existing, error: existingError } = await supabase
-        .from('questions').select('answer_round, hotspot_live').eq('id', questionId).eq('session_id', sessionId).maybeSingle()
+        .from('questions').select('answer_round, hotspot_live, timing_version').eq('id', questionId).eq('session_id', sessionId).maybeSingle()
       if (existingError) throw existingError
       if (!existing) return jsonResponse({ message: '找不到題目。' }, 404)
       if (existing.hotspot_live) return jsonResponse({ message: '請使用「再做一次」開啟新的圖上點選。' }, 409)
+      if (existing.timing_version === 1) return jsonResponse({ message: '個人計時題請使用再做一次，保留原題作答。' }, 409)
       const { data, error } = await supabase
         .from('questions')
         .update({
@@ -1979,7 +1999,7 @@ Deno.serve(async (req) => {
       if (!validUuid(questionId)) return jsonResponse({ message: '題目資料格式不正確。' }, 400)
       const { data: question, error: questionError } = await supabase
         .from('questions')
-        .select('id, type, options, choices')
+        .select('id, type, options, choices, timing_version')
         .eq('id', questionId)
         .eq('session_id', sessionId)
         .maybeSingle()
@@ -2015,6 +2035,13 @@ Deno.serve(async (req) => {
         }
       }
 
+      // Publishing a key must not reveal it while a student still has a valid
+      // personal window, or leave late answers outside the grading pass.
+      if (question.timing_version === 1) {
+        const sealed = await supabase.rpc('seal_question_collection', { target_session: sessionId, target_question: questionId, allow_partial: false })
+        if (sealed.error) return jsonResponse({ message: sealed.error.message }, 409)
+      }
+
       if (values.length) {
         const { error: keyError } = await supabase.from('question_keys')
           .upsert({ question_id: questionId, session_id: sessionId, correct_values: values },
@@ -2047,7 +2074,7 @@ Deno.serve(async (req) => {
       if (!validUuid(questionId)) return jsonResponse({ message: '題目資料格式不正確。' }, 400)
       const { data: question, error: questionError } = await supabase
         .from('questions')
-        .select('id, type, allow_multiple, options, status')
+        .select('id, type, allow_multiple, options, status, timing_version')
         .eq('id', questionId)
         .eq('session_id', sessionId)
         .maybeSingle()
@@ -2060,6 +2087,13 @@ Deno.serve(async (req) => {
       if (question.type === 'rating') return jsonResponse({ message: '評分題沒有標準答案，不需要判定對錯。' }, 400)
       const correctAnswers = normalizedOptions(input.correctAnswers).filter((answer) => available.has(answer))
       const expected = [...correctAnswers].sort()
+      // Publishing a key must not reveal it while a student still has a valid
+      // personal window, or leave late answers outside the grading pass.
+      if (question.timing_version === 1) {
+        const sealed = await supabase.rpc('seal_question_collection', { target_session: sessionId, target_question: questionId, allow_partial: false })
+        if (sealed.error) return jsonResponse({ message: sealed.error.message }, 409)
+      }
+
       const { error: updateQuestionError } = await supabase
         .from('questions')
         .update({

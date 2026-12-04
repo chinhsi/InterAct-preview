@@ -45,7 +45,7 @@ type Props = {
   busy: boolean
   isCurrentQuestion: boolean
   onlineCount: number
-  onAnalyze: () => void
+  onAnalyze: (allowPartial?: boolean) => void
   onAnalyzeFile: (responseId: string) => void
   onStopQuestion: () => Promise<void>
   onResumeQuestion: () => Promise<void>
@@ -176,7 +176,7 @@ function AiAnalysisPanel({
     <section className="panel ai-analysis-panel">
       <div className="panel-heading">
         <h2><Sparkles size={18} />AI 完整分析</h2>
-        <button disabled={!canAnalyze || analysisBusy} type="button" onClick={onAnalyze}>
+        <button disabled={!canAnalyze || analysisBusy} type="button" onClick={() => onAnalyze()}>
           <Sparkles size={16} />
           {analysisBusy
             ? gradeProgress ? `批改中 ${gradeProgress.done}/${gradeProgress.total}...` : '分析中...'
@@ -187,6 +187,9 @@ function AiAnalysisPanel({
               : analysis ? '重新分析' : 'AI 分析'}
         </button>
       </div>
+      {question.timing_version === 1 && canAnalyze && <button disabled={analysisBusy} type="button" className="ghost-button" onClick={() => {
+        if (window.confirm('只綜整目前已收到的作答，並封存本輪收件；尚未提交的答案之後不能補入。確定？')) onAnalyze(true)
+      }}>以目前作答綜整並封存</button>}
       {!canAnalyze && (
         <p className="muted">
           {isBoard

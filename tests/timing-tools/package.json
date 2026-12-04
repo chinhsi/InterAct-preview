@@ -1,0 +1,1 @@
+{"private":true,"description":"Optional isolated local validation tools; install into a separate prefix","dependencies":{"@electric-sql/pglite":"0.6.1","@playwright/test":"1.65.2"}}

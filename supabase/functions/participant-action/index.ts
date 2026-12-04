@@ -1,3 +1,5 @@
+import { wavDurationMs } from '../_shared/wav-timing.ts'
+import { requireQuestionAttempt } from '../_shared/question-attempts.ts'
 import { corsHeaders, jsonResponse, errorDetail } from '../_shared/ai.ts'
 import { analyzeAudioResponse, removeRecording } from '../_shared/audio-analysis.ts'
 import { surveyOtherNeedsText, surveyOtherOption } from '../_shared/survey-options.ts'
@@ -250,6 +252,17 @@ Deno.serve(async (req) => {
       })
       if (error) throw error
       return jsonResponse({ accepted })
+    }
+
+    if (action === 'begin_question_attempt') {
+      const participant = await verifyParticipant(supabase, sessionId, participantId, participantToken)
+      if (!participant) return jsonResponse({ message: '學員權限失效，請重新加入。' }, 403)
+      if (!validUuid(input.questionId) || !Number.isSafeInteger(input.round)) return jsonResponse({ message: '題目資料不正確。' }, 400)
+      const { data, error } = await supabase.rpc('begin_question_attempt', {
+        target_session: sessionId, target_question: input.questionId, target_participant: participant.id, target_round: input.round,
+      })
+      if (error) return jsonResponse({ message: error.message }, 409)
+      return jsonResponse(data)
     }
 
     if (action === 'choose_classroom_group') {
@@ -557,6 +570,17 @@ Deno.serve(async (req) => {
         input.round > 2147483647 || !answerText || answerText.length > 1000) {
         return jsonResponse({ message: '作答資料格式不正確。' }, 400)
       }
+      const { data: timingQuestion, error: timingError } = await supabase.from('questions').select('*').eq('id', input.questionId).eq('session_id', sessionId).single()
+      if (timingError) throw timingError
+      const attempt = await requireQuestionAttempt(supabase, timingQuestion, participant.id, input.attemptId)
+      if (attempt) {
+        const { data, error } = await supabase.rpc('submit_timed_written_answer', {
+          target_attempt: attempt.id, response_text: answerText,
+        })
+        if (error) return jsonResponse({ message: error.message }, 409)
+        if (data.created) EdgeRuntime.waitUntil(gradeWrittenAnswer(supabase, data.answer.id))
+        return jsonResponse({ answer: data.answer })
+      }
       const { data, error } = await supabase.rpc('submit_written_answer', {
         target_session: sessionId, target_question: input.questionId, target_participant: participant.id,
         target_round: input.round, response_text: answerText,
@@ -578,18 +602,24 @@ Deno.serve(async (req) => {
       if (!values.length) return jsonResponse({ message: '請先完成作答。' }, 400)
 
       const { data: question, error: questionError } = await supabase.from('questions')
-        .select('id, type, status, options, answer_round, answer_seconds, started_at, target_participant_ids')
+        .select('*')
         .eq('id', questionId).eq('session_id', sessionId).maybeSingle()
       if (questionError) throw questionError
       if (!question || !['ordering', 'matching'].includes(question.type)) {
         return jsonResponse({ message: '找不到這一題。' }, 404)
       }
       if (question.target_participant_ids && !question.target_participant_ids.includes(participantId)) return jsonResponse({ message: '這一題沒有派送給你。' }, 403)
-      if (question.status !== 'active') return jsonResponse({ message: '本題已停止作答。' }, 409)
+      const timingAttempt = await requireQuestionAttempt(supabase, question, participant.id, input.attemptId)
+      if (timingAttempt?.submitted_at) {
+        const existing = await supabase.from('answers').select('*').eq('question_id', questionId).eq('participant_id', participant.id).eq('round', timingAttempt.round).single()
+        if (existing.error) throw existing.error
+        return jsonResponse({ answer: existing.data })
+      }
+      if (!timingAttempt && question.status !== 'active') return jsonResponse({ message: '本題已停止作答。' }, 409)
       // The insert policy enforces the deadline for answers the browser writes
       // directly, but this path runs as service_role and skips it, so the same
       // rule — the limit plus three seconds for a slow phone — is applied here.
-      if (question.answer_seconds && question.started_at) {
+      if (!timingAttempt && question.answer_seconds && question.started_at) {
         const closesAt = new Date(question.started_at).getTime() + (question.answer_seconds + 3) * 1000
         if (Date.now() > closesAt) return jsonResponse({ message: '作答時間已經結束。' }, 409)
       }
@@ -615,7 +645,7 @@ Deno.serve(async (req) => {
         participant_name: participant.name,
         answer_values: values,
         is_correct: isCorrect,
-        round: question.answer_round,
+        round: timingAttempt?.round ?? question.answer_round,
       }).select('*').maybeSingle()
       if (insertError) {
         if (insertError.code === '23505') return jsonResponse({ message: '這一輪你已經作答過了。' }, 409)
@@ -943,7 +973,7 @@ Deno.serve(async (req) => {
 
       const { data: question, error: questionError } = await supabase
         .from('questions')
-        .select('id, session_id, screenshot_id, type, status, prompt_text, target_participant_ids, audio_ai_grading')
+        .select('*')
         .eq('id', questionId)
         .eq('session_id', sessionId)
         .maybeSingle()
@@ -976,7 +1006,8 @@ Deno.serve(async (req) => {
         } })
       }
 
-      if (question.status !== 'active') return jsonResponse({ message: '本題已停止作答。' }, 409)
+      const recordingAttempt = await requireQuestionAttempt(supabase, question, participant.id, input.attemptId)
+      if (!recordingAttempt && question.status !== 'active') return jsonResponse({ message: '本題已停止作答。' }, 409)
 
       const { data: activeSession, error: activeSessionError } = await supabase
         .from('sessions')
@@ -984,7 +1015,7 @@ Deno.serve(async (req) => {
         .eq('id', sessionId)
         .maybeSingle()
       if (activeSessionError) throw activeSessionError
-      if (activeSession?.status !== 'active') return jsonResponse({ message: '課程已經結束，無法送出錄音。' }, 409)
+      if (!recordingAttempt && activeSession?.status !== 'active') return jsonResponse({ message: '課程已經結束，無法送出錄音。' }, 409)
 
       if (action === 'prepare_recording_upload') {
         const fileSize = Number(input.fileSize)
@@ -998,7 +1029,17 @@ Deno.serve(async (req) => {
           .eq('participant_id', participantId)
         if (countError) throw countError
         if (count) return jsonResponse({ message: '本題已經送出錄音。' }, 409)
-        const recordingId = crypto.randomUUID()
+        let recordingId = recordingAttempt?.recording_id || crypto.randomUUID()
+        if (recordingAttempt && !recordingAttempt.recording_id) {
+          const saved = await supabase.from('question_attempts').update({ recording_id: recordingId, phase: 'uploading' }).eq('id', recordingAttempt.id).is('recording_id', null).select('recording_id').maybeSingle()
+          if (saved.error) throw saved.error
+          if (saved.data) recordingId = saved.data.recording_id
+          else {
+            const existing = await supabase.from('question_attempts').select('recording_id').eq('id', recordingAttempt.id).single()
+            if (existing.error) throw existing.error
+            recordingId = existing.data.recording_id
+          }
+        }
         const storagePath = `sessions/${sessionId}/recordings/${questionId}/${participantId}/${recordingId}.wav`
         const { data, error } = await supabase.storage.from('interact-recordings').createSignedUploadUrl(storagePath)
         if (error) throw error
@@ -1019,7 +1060,23 @@ Deno.serve(async (req) => {
         return jsonResponse({ message: '錄音檔大小不符合限制。' }, 400)
       }
 
-      const { data: response, error: responseError } = await supabase
+      if (recordingAttempt) {
+        let actualDuration: number
+        try { actualDuration = wavDurationMs(new Uint8Array(await audioBlob.arrayBuffer())) }
+        catch { return jsonResponse({ message: '錄音 WAV 格式不正確，請使用本輪錄音。' }, 400) }
+        const maximum = Math.min(recordingAttempt.question_snapshot.answer_seconds || 180, 180) * 1000
+        if (actualDuration < 250 || actualDuration > maximum + 500 || Math.abs(actualDuration - durationMs) > 2000) return jsonResponse({ message: '錄音長度超過本輪限制或與錄音資料不符。' }, 400)
+      }
+      let response: { id: string; analysis_status: string; submitted_at: string }
+      if (recordingAttempt) {
+        const saved = await supabase.rpc('submit_attempt_recording', {
+          target_attempt: recordingAttempt.id, recording: recordingId, path: storagePath, duration: durationMs, bytes: audioBlob.size,
+        })
+        if (saved.error) return jsonResponse({ message: saved.error.message }, 409)
+        response = saved.data.response
+        if (!saved.data.created) return jsonResponse({ response })
+      } else {
+      const { data: legacyResponse, error: responseError } = await supabase
         .from('audio_responses')
         .insert({
           id: recordingId,
@@ -1049,56 +1106,60 @@ Deno.serve(async (req) => {
         throw answerError
       }
 
-      if (question.audio_ai_grading === false) return jsonResponse({ response })
-      EdgeRuntime.waitUntil((async () => {
-        try {
-          const { data: screenshot, error: screenshotError } = await supabase
-            .from('screenshots')
-            .select('public_url')
-            .eq('id', question.screenshot_id)
-            .single()
-          if (screenshotError || !screenshot?.public_url) throw new Error('找不到錄音題目的截圖。')
-          const request = {
-            mode: question.type as 'pronunciation' | 'oral_response',
-            promptText: question.prompt_text,
-            screenshotUrl: screenshot.public_url,
-            audioBytes: new Uint8Array(await audioBlob.arrayBuffer()),
-            audioMimeType: 'audio/wav',
-          }
-          let analysis = null
-          let lastError: unknown = null
-          for (let attempt = 0; attempt < 2 && !analysis; attempt += 1) {
-            try {
-              analysis = await analyzeAudioResponse(request)
-            } catch (error) {
-              lastError = error
-            }
-          }
-          if (!analysis) throw lastError || new Error('Audio analysis failed.')
-          await supabase.from('audio_responses').update({
-            analysis_status: 'success',
-            detected_language: analysis.detected_language,
-            transcript: analysis.transcript,
-            score: analysis.score,
-            analysis_json: analysis,
-            analyzed_at: new Date().toISOString(),
-          }).eq('id', recordingId)
-          await supabase.from('answers').update({ answer_text: '[錄音分析完成]' })
-            .eq('question_id', questionId)
-            .eq('participant_id', participantId)
-        } catch (error) {
-          const detail = errorDetail(error, 'Audio analysis failed.')
-          console.error('audio analysis failed', detail)
-          await supabase.from('audio_responses').update({
-            analysis_status: 'failed',
-            error_message: detail.slice(0, 1000),
-            analyzed_at: new Date().toISOString(),
-          }).eq('id', recordingId)
-          await supabase.from('answers').update({ answer_text: '[錄音分析失敗]' })
-            .eq('question_id', questionId)
-            .eq('participant_id', participantId)
+      response = legacyResponse
+      }
+      const gradingQuestion = recordingAttempt?.question_snapshot || question
+      if (gradingQuestion.audio_ai_grading === false) return jsonResponse({ response })
+      const assess = async () => {
+      try {
+        const { data: screenshot, error: screenshotError } = await supabase
+          .from('screenshots')
+          .select('public_url')
+          .eq('id', gradingQuestion.screenshot_id)
+          .single()
+        if (screenshotError || !screenshot?.public_url) throw new Error('找不到錄音題目的截圖。')
+        const request = {
+          mode: gradingQuestion.type as 'pronunciation' | 'oral_response',
+          promptText: gradingQuestion.prompt_text,
+          screenshotUrl: screenshot.public_url,
+          audioBytes: new Uint8Array(await audioBlob.arrayBuffer()),
+          audioMimeType: 'audio/wav',
         }
-      })())
+        let analysis = null
+        let lastError: unknown = null
+        for (let attempt = 0; attempt < 2 && !analysis; attempt += 1) {
+          try {
+            analysis = await analyzeAudioResponse(request)
+          } catch (error) {
+            lastError = error
+          }
+        }
+        if (!analysis) throw lastError || new Error('Audio analysis failed.')
+        await supabase.from('audio_responses').update({
+          analysis_status: 'success',
+          detected_language: analysis.detected_language,
+          transcript: analysis.transcript,
+          score: analysis.score,
+          analysis_json: analysis,
+          analyzed_at: new Date().toISOString(),
+        }).eq('id', recordingId)
+        await supabase.from('answers').update({ answer_text: '[錄音分析完成]' })
+          .eq('question_id', questionId)
+          .eq('participant_id', participantId)
+      } catch (error) {
+        const detail = errorDetail(error, 'Audio analysis failed.')
+        console.error('audio analysis failed', detail)
+        await supabase.from('audio_responses').update({
+          analysis_status: 'failed',
+          error_message: detail.slice(0, 1000),
+          analyzed_at: new Date().toISOString(),
+        }).eq('id', recordingId)
+        await supabase.from('answers').update({ answer_text: '[錄音分析失敗]' })
+          .eq('question_id', questionId)
+          .eq('participant_id', participantId)
+      }
+      }
+      EdgeRuntime.waitUntil(assess())
       return jsonResponse({ response })
     }
 
@@ -1147,6 +1208,7 @@ Deno.serve(async (req) => {
     }
     return jsonResponse({ event, won: event.payload?.winner_id === participantId })
   } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'INTERACT_ATTEMPT_STATE' && 'message' in error) return jsonResponse({ message: String(error.message) }, 409)
     const detail = errorDetail(error, 'Participant action failed.')
     console.error('participant-action failed', detail)
     return jsonResponse({
