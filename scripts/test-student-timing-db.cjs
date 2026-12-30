@@ -161,6 +161,12 @@ async function main() {
   assert.equal((await query("select has_function_privilege('anon','interact.begin_question_attempt(uuid,uuid,uuid,integer)','execute') as allowed"))[0].allowed,false)
   assert.equal((await query("select has_table_privilege('authenticated','interact.question_attempts','insert') as allowed"))[0].allowed,false)
   pass('attempts are read-scoped and every mutation RPC remains server-only')
+  const examId=crypto.randomUUID()
+  const examItems=[{type:'multiple_choice',prompt_text:'Synthetic check',options:['A','B'],points:100,accepted_answers:['A'],rubric:''}]
+  const publishedExam=(await query('select interact.publish_original_exam($1,$2,$3,null,null,$4,$5) q',[sid,examId,'Synthetic original exam',JSON.stringify({pages:[]}),JSON.stringify(examItems)]))[0].q
+  assert.equal(publishedExam.id,examId)
+  assert.equal((await query('select count(*)::int n from interact.quiz_items i join interact.quizzes q on q.id=i.quiz_id where q.question_id=$1',[examId]))[0].n,1)
+  pass('the actual original-exam publication RPC creates its question and item atomically')
   const board = await make('board',null,null)
   await query('update interact.questions set timing_version=0 where id=$1',[board.id])
   const repeatedBoard = (await query('select interact.repeat_assignment($1,$2,$3) q',[sid,board.id,crypto.randomUUID()]))[0].q

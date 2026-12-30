@@ -25,7 +25,7 @@ let sessionId, presenterToken
 const teacher = await member()
 const check = label => console.log('PASS', label)
 try {
-  const created = await invoke(teacher, 'create-session', { title: 'InterAct upgrade verification 2026-12-04', ownerKey })
+  const created = await invoke(teacher, 'create-session', { title: 'InterAct upgrade verification 2026-12-30', ownerKey })
   ;({ sessionId, presenterToken } = created)
   assert(sessionId && presenterToken)
   const present = body => invoke(teacher, 'presenter-action', { sessionId, presenterToken, ...body })
@@ -61,6 +61,9 @@ try {
   }
   const q = await question('short_answer')
   assert.deepEqual(q.target_participant_ids, [ids[0]])
+  const started = await learn(0, { action: 'begin_question_attempt', questionId: q.id, round: q.answer_round })
+  assert.equal(started.attempt.question_id,q.id)
+  await new Promise(resolve => setTimeout(resolve,2200))
   const answer = i => ({ session_id: sessionId, question_id: q.id, participant_id: ids[i],
     participant_name: joined[i].participant.name, answer_text: 'synthetic verification answer', round: q.answer_round })
   const accepted = await learners[0].from('answers').insert(answer(0)).setHeader('x-interact-participant-token', joined[0].participantToken)
