@@ -1,8 +1,10 @@
-const { app, BrowserWindow, desktopCapturer, ipcMain, screen, shell, systemPreferences } = require('electron')
+const { app, BrowserWindow, crashReporter, desktopCapturer, ipcMain, screen, shell, systemPreferences } = require('electron')
 const { fitAndCentre, overlayBoundsFor } = require('./windowPlacement.cjs')
 const path = require('node:path')
 const fs = require('node:fs')
+const os = require('node:os')
 const portableConfig = require('./portableConfig.cjs')
+const { registerDesktopUpdates, fetchBackendRevision } = require('./desktopUpdates.cjs')
 
 // The preview is installed alongside the classroom version. Electron derives
 // its default profile from package.json (still named InterAct), so a distinct
@@ -51,6 +53,30 @@ process.on('unhandledRejection', (reason) => logFatalError('unhandledRejection',
 // occlusion tracking throttles rendering for windows it thinks are covered,
 // which fights that pattern; disable it like other frequently-hidden apps do.
 app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion')
+
+if (process.platform === 'win32') {
+  try {
+    crashReporter.start({ uploadToServer: false })
+  } catch (error) {
+    logFatalError('crashReporter', error)
+  }
+}
+
+function writeProcessExit(event, details) {
+  writeDiagnostic({
+    event,
+    ...details,
+    electron: process.versions.electron,
+    os: os.release(),
+  })
+}
+
+app.on('child-process-gone', (_event, details) => {
+  if (details.reason === 'clean-exit') return
+  writeProcessExit('desktop-child-process-gone', {
+    type: details.type, reason: details.reason, exitCode: details.exitCode,
+  })
+})
 
 const isDesktopDev = process.env.INTERACT_DESKTOP_DEV === '1'
 const APP_USER_MODEL_ID = isPreviewBuild ? 'tw.interact.presenter.preview' : 'tw.interact.presenter.desktop'
@@ -121,6 +147,12 @@ function requireUuid(value, label = 'session') {
 }
 
 function configureWebContents(window) {
+  const title = window.getTitle()
+  window.webContents.on('render-process-gone', (_event, { reason, exitCode }) => {
+    if (reason === 'clean-exit') return
+    writeProcessExit('desktop-renderer-gone', { window: title, reason, exitCode })
+  })
+
   window.webContents.setWindowOpenHandler(({ url }) => {
     try {
       const parsed = new URL(url)
@@ -202,8 +234,15 @@ function createWindow() {
     console.error('InterAct failed to load', { errorCode, errorDescription, validatedUrl })
   })
 
-  mainWindow.webContents.on('render-process-gone', (_event, details) => {
-    console.error('InterAct renderer process gone', details)
+  const controlWindow = mainWindow
+  let lastRecoveryAt = null
+  controlWindow.webContents.on('render-process-gone', (_event, { reason }) => {
+    if (isQuitting || controlWindow.isDestroyed() || !['crashed', 'abnormal-exit', 'oom', 'killed'].includes(reason)) return
+    const now = Date.now()
+    if (lastRecoveryAt !== null && now - lastRecoveryAt < 60_000) return
+    lastRecoveryAt = now
+    // Reload the same HashRouter URL so a renderer crash does not end the class.
+    controlWindow.webContents.reload()
   })
 
   mainWindow.on('restore', () => {
@@ -559,38 +598,47 @@ function createWordCloudWindow(sessionId) {
   })
 }
 
-function createQuestionDetailWindow(route, title) {
+function createQuestionDetailWindow(route, title, joinDisplay = false) {
+  const loadDetail = (window) => {
+    void loadAppRoute(window, route).catch(error => {
+      if (error?.code === 'ERR_ABORTED' || window.isDestroyed()) return
+      console.error('detail window navigation failed', { message: error?.message })
+      window.close()
+    })
+  }
+  const workArea = displayForBounds(safeBounds(mainWindow)).workArea
+  const bounds = fitAndCentre(
+    workArea,
+    Math.max(joinDisplay ? 0 : 800, Math.round(workArea.width * 0.8)),
+    Math.max(joinDisplay ? 0 : 600, Math.round(workArea.height * 0.8)),
+    joinDisplay ? 0 : 12,
+  )
   if (quizReviewWindow && !quizReviewWindow.isDestroyed()) {
     overlayVisibilitySuppressed = true
     overlayWindow?.hide()
     mainWindow?.hide()
-    loadAppRoute(quizReviewWindow, route)
+    loadDetail(quizReviewWindow)
     if (quizReviewWindow.isMinimized()) quizReviewWindow.restore()
+    if (joinDisplay) {
+      quizReviewWindow.setMinimumSize(0, 0)
+      quizReviewWindow.setBounds(bounds)
+    } else {
+      quizReviewWindow.setMinimumSize(760, 520)
+    }
     quizReviewWindow.show()
     quizReviewWindow.moveTop()
     quizReviewWindow.focus()
     return
   }
 
-  const workArea = displayForBounds(safeBounds(mainWindow)).workArea
-  const { x, y, width, height } = fitAndCentre(
-    workArea,
-    Math.max(800, Math.round(workArea.width * 0.8)),
-    Math.max(600, Math.round(workArea.height * 0.8)),
-    12,
-  )
-
   overlayVisibilitySuppressed = true
   overlayWindow?.hide()
   mainWindow?.hide()
 
   const nextQuizReviewWindow = new BrowserWindow({
-    x,
-    y,
-    width,
-    height,
-    minWidth: 760,
-    minHeight: 520,
+    ...bounds,
+    minWidth: joinDisplay ? 0 : 760,
+    minHeight: joinDisplay ? 0 : 520,
     frame: false,
     show: false,
     resizable: true,
@@ -610,7 +658,7 @@ function createQuestionDetailWindow(route, title) {
   applyTaskbarIdentity(nextQuizReviewWindow)
   configureWebContents(nextQuizReviewWindow)
   nextQuizReviewWindow.setAlwaysOnTop(true, TOPMOST_LEVEL, QUIZ_REVIEW_RELATIVE_LEVEL)
-  loadAppRoute(nextQuizReviewWindow, route)
+  loadDetail(nextQuizReviewWindow)
   // A detail window that dies takes the presenter's controls with it, because
   // they were hidden to make room for it — so the presenter is left with no
   // window at all and calls it a crash. None of this should ever fire; if it
@@ -740,6 +788,21 @@ function captureSourceForDisplay(sources, targetDisplay) {
   })[0]
 }
 
+function fromPresenterHome(event) {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return false
+  const url = event.sender.getURL()
+  return Boolean(url && event.senderFrame === event.sender.mainFrame && new URL(url).hash.split('?')[0] === '#/presenter/new')
+}
+
+registerDesktopUpdates({ app, ipcMain, shell,
+  assetPrefix: app.getName() === 'InterActPlus' ? 'InterActPlus' : 'InterAct',
+  portable: Boolean(process.env.PORTABLE_EXECUTABLE_FILE), fromHome: fromPresenterHome,
+})
+ipcMain.handle('update:backend-revision', (event, ref, key) => {
+  if (!fromPresenterHome(event)) throw new Error('請回到首頁再檢查課堂功能。')
+  return fetchBackendRevision(ref, key)
+})
+
 ipcMain.on('config:read-portable', (event) => {
   event.returnValue = portableConfig.readConfig(PORTABLE_CONFIG_DIRECTORY)
 })
@@ -865,6 +928,15 @@ ipcMain.handle('window:return-from-session-report', async (event) => {
 ipcMain.handle('window:open-roster', (_event, sessionId) => {
   createRosterWindow(sessionId)
 })
+ipcMain.handle('window:open-join-display', (event, joinUrl) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents ||
+      event.senderFrame !== event.sender.mainFrame ||
+      !/^#\/presenter\/[a-f\d-]{36}(?:\?|$)/i.test(new URL(event.sender.getURL()).hash)) return
+  const url = typeof joinUrl === 'string' && joinUrl.length <= 2048 ? URL.parse(joinUrl) : null
+  if (!url || !['https:', 'http:'].includes(url.protocol)) throw new Error('加入場次網址不正確。')
+  const search = new URLSearchParams({ url: url.href })
+  createQuestionDetailWindow(`/join-display?${search}`, 'InterAct 加入場次', true)
+})
 
 ipcMain.handle('window:open-word-cloud', (_event, sessionId) => {
   requireUuid(sessionId)
@@ -888,10 +960,11 @@ ipcMain.handle('window:open-board-review', (_event, sessionId, questionId) => {
   createQuestionDetailWindow(`/board-review/${sessionId}/${questionId}`, 'InterAct 討論板')
 })
 
-ipcMain.handle('window:open-submission-review', (_event, sessionId, questionId) => {
+ipcMain.handle('window:open-submission-review', (_event, sessionId, questionId, responseId) => {
   requireUuid(sessionId)
   requireUuid(questionId, 'question')
-  createQuestionDetailWindow(`/submission-review/${sessionId}/${questionId}`, 'InterAct 作答檢視')
+  const selection = typeof responseId === 'string' && /^[0-9a-f-]{36}$/i.test(responseId) ? '?response=' + responseId : ''
+  createQuestionDetailWindow(`/submission-review/${sessionId}/${questionId}${selection}`, 'InterAct 作答檢視')
 })
 
 ipcMain.handle('window:open-ordering-review', (_event, sessionId, questionId) => {

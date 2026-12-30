@@ -1,3 +1,4 @@
+import { PronunciationFeedback } from './PronunciationFeedback'
 import { CircleStop, Mic, RotateCcw, Send } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { recordingToWav } from '../lib/audio'
@@ -169,7 +170,12 @@ export function AudioRecorder({ busy, question, response, onSubmit, locale = 'zh
     const analysis = locale === 'en' ? originalAnalysis?.translations?.en || originalAnalysis : originalAnalysis
     return (
       <div className="audio-response-card" aria-live="polite">
-        {response.analysis_status === 'success' && analysis ? (
+        {question.audio_ai_grading === false ? (
+          <><p className="muted">{response.score != null
+            ? (locale === 'en' ? 'Teacher score' : '教師評分') + ' ' + response.score + '/100'
+            : (locale === 'en' ? 'Submitted for teacher review.' : '錄音已送出，等待老師評分。')}</p>
+          {response.signed_url && <audio controls preload="metadata" src={response.signed_url} />}</>
+        ) : response.analysis_status === 'success' && analysis ? (
           <>
             <div className="audio-feedback-heading">
               <div>
@@ -185,6 +191,7 @@ export function AudioRecorder({ busy, question, response, onSubmit, locale = 'zh
               <div><strong>{participantText(locale, 'clarity')}</strong><p>{analysis.clarity}</p></div>
               <div><strong>{participantText(locale, 'completeness')}</strong><p>{analysis.completeness}</p></div>
             </div>
+            <PronunciationFeedback analysis={originalAnalysis} locale={locale} />
             <div className="audio-feedback-section"><strong>{participantText(locale, 'doneWell')}</strong><ul>{analysis.strengths.map((item) => <li key={item}>{item}</li>)}</ul></div>
             <div className="audio-feedback-section"><strong>{participantText(locale, 'nextStep')}</strong><ul>{analysis.improvements.map((item) => <li key={item}>{item}</li>)}</ul></div>
             <details><summary>{participantText(locale, 'transcript')}</summary><p>{analysis.transcript || participantText(locale, 'noTranscript')}</p></details>

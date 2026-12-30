@@ -3,10 +3,12 @@ import type { FormEvent } from 'react'
 import { Send } from 'lucide-react'
 import { AudioRecorder } from './AudioRecorder'
 import { RatingAnswer } from './RatingAnswer'
+import { ParticipantAnswerReview } from './ParticipantAnswerReview'
 import { ParticipantWrittenGrade } from './ParticipantWrittenGrade'
 import { participantText } from '../lib/participantI18n'
 import { answerDeadline, formatSeconds, useSecondsLeft } from '../lib/questionTiming'
 import { HotspotImage } from './HotspotImage'
+import { ParticipantLiveHotspot } from './ParticipantLiveHotspot'
 import { MatchingAnswer, OrderingAnswer } from './OrderingAnswer'
 import { parsePins, serialisePins } from '../lib/hotspot'
 import type { ParticipantLocale } from '../lib/participantI18n'
@@ -26,9 +28,11 @@ type Props = {
   imageUrl?: string | null
   onSubmitAudio: (file: File, durationMs: number) => Promise<void>
   locale?: ParticipantLocale
+  hotspotCredentials?: { sessionId: string; participantId: string; participantToken: string }
+  sessionActive?: boolean
 }
 
-export function ParticipantQuestionView({ question, answer, audioBusy, audioResponse, imageUrl, orderedBusy, onSubmit, onSubmitOrdered, onSubmitAudio, locale = 'zh-TW' }: Props) {
+export function ParticipantQuestionView({ question, answer, audioBusy, audioResponse, imageUrl, orderedBusy, onSubmit, onSubmitOrdered, onSubmitAudio, locale = 'zh-TW', hotspotCredentials, sessionActive }: Props) {
   const [textAnswer, setTextAnswer] = useState('')
   const [writtenSubmitting, setWrittenSubmitting] = useState(false)
   const [selectedOptions, setSelectedOptions] = useState<string[]>([])
@@ -54,6 +58,8 @@ export function ParticipantQuestionView({ question, answer, audioBusy, audioResp
   // app feel arbitrary.
   const timeUp = secondsLeft === 0
   const acceptingAnswers = question.status === 'active' && !timeUp
+  const markedChoice = question.status !== 'active' && ['multiple_choice', 'true_false'].includes(question.type)
+    && Boolean(question.correct_answers?.length || question.correct_answer)
   const translation = locale === 'en' ? question.translations?.en : undefined
   const englishTypeTitles: Partial<Record<Question['type'], string>> = {
     poll: 'Poll',
@@ -92,17 +98,19 @@ export function ParticipantQuestionView({ question, answer, audioBusy, audioResp
           {participantText(locale, 'timeLeft')} {formatSeconds(secondsLeft)}
         </p>
       )}
-      {question.status !== 'active' && <p className="muted">{participantText(locale, 'questionEnded')}</p>}
+      {question.status !== 'active' && !(markedChoice && answer) && <p className="muted">{participantText(locale, 'questionEnded')}</p>}
       {question.status === 'active' && timeUp && <p className="muted">{participantText(locale, 'answerClosed')}</p>}
       {isAudioQuestion && (
         <AudioRecorder busy={audioBusy} locale={locale} question={question} response={audioResponse} onSubmit={onSubmitAudio} />
       )}
       {question.type === 'rating' && !answer && acceptingAnswers && <RatingAnswer english={locale === 'en'} key={question.id} onSubmit={onSubmit} />}
-      {answer && !isAudioQuestion && !['hotspot', 'ordering', 'matching'].includes(question.type) && <p className="success">{participantText(locale, 'submittedAnswer')}{answer.answer_values?.map(displayAnswer).join(locale === 'en' ? ', ' : '、') || (answer.answer_value ? displayAnswer(answer.answer_value) : answer.answer_text)}</p>}
+      {answer && markedChoice && <ParticipantAnswerReview answer={answer} question={question} locale={locale}
+        correctValues={[]} screenshot={null} revealCorrectOnSuccess={false} />}
+      {answer && !markedChoice && !isAudioQuestion && !['hotspot', 'ordering', 'matching'].includes(question.type) && <p className="success">{participantText(locale, 'submittedAnswer')}{answer.answer_values?.map(displayAnswer).join(locale === 'en' ? ', ' : '、') || (answer.answer_value ? displayAnswer(answer.answer_value) : answer.answer_text)}</p>}
       {question.written_grading && answer?.question_id === question.id && answer.round === question.answer_round && (
         <ParticipantWrittenGrade answer={answer} key={answer.id} locale={locale} />
       )}
-      {answer && question.type === 'hotspot' && (
+      {answer && question.type === 'hotspot' && !question.hotspot_live && (
         <p className="success">{participantText(locale, 'answerSent')}</p>
       )}
       {question.type === 'ordering' && !answer && acceptingAnswers && (
@@ -130,7 +138,23 @@ export function ParticipantQuestionView({ question, answer, audioBusy, audioResp
             : participantText(locale, 'answerSent')}
         </p>
       )}
-      {question.type === 'hotspot' && imageUrl && (
+      {question.type === 'hotspot' && question.hotspot_live && typeof answer?.hotspot_score === 'number' && (
+        <p className="success" role="status">{locale === 'en' ? 'Points for this question ' : '本題加分 '}{answer.hotspot_score}</p>
+      )}
+      {question.type === 'hotspot' && question.hotspot_live && imageUrl && hotspotCredentials && (
+        <ParticipantLiveHotspot
+          {...hotspotCredentials}
+          key={question.id}
+          active={acceptingAnswers && Boolean(sessionActive)}
+          paused={question.hotspot_pins_paused === true}
+          imageUrl={imageUrl}
+          limit={question.max_pins || 1}
+          locale={locale}
+          questionId={question.id}
+          archivedPins={answer?.answer_values}
+        />
+      )}
+      {question.type === 'hotspot' && !question.hotspot_live && imageUrl && (
         <div className="participant-hotspot">
           <HotspotImage
             alt={participantText(locale, 'imageAlt')}

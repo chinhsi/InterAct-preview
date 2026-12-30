@@ -1,3 +1,4 @@
+import { PronunciationFeedback } from './PronunciationFeedback'
 import { ArrowDownUp, AudioLines, CheckCircle2, ChevronLeft, ChevronRight, Dice5, Download, Eye, EyeOff, FileUp, LoaderCircle, Maximize2, PencilLine, RotateCcw, Settings2, Shuffle, Sparkles, SquareX, X } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
@@ -13,6 +14,7 @@ import { isImageFileName } from '../lib/fileKinds'
 import { boardAction, loadBoard } from '../lib/boardData'
 import type { BoardSnapshot } from '../lib/boardData'
 import { HotspotImage } from './HotspotImage'
+import { HotspotReview } from './HotspotReview'
 import { parsePins, pinColor, pinLabel } from '../lib/hotspot'
 import { QuestionStopControl } from './QuestionStopControl'
 import { TimingRow } from './TimingRow'
@@ -35,6 +37,8 @@ type Props = {
   // Which upload is being marked right now, and how far a mark-everything run has got.
   fileBusyId: string
   gradeProgress: { done: number; total: number } | null
+  onGradeUploads: (questionId: string) => void
+  onGradeRecording: (questionId: string, responseId: string, score: number) => Promise<void>
   analysis: QuestionAnalysis | null
   analysisBusy: boolean
   analysisError: string
@@ -341,8 +345,8 @@ function SubmissionViewer({ plates, index, onClose, onMove }: {
 // One row per student, not per file: an essay photographed as three pages is
 // one answer, and the marker treats it that way too.
 function UploadResults({
-  anonymousEnabled, fileBusyId, fileResponses, question, onAnalyzeFile,
-}: Pick<Props, 'anonymousEnabled' | 'fileBusyId' | 'fileResponses' | 'onAnalyzeFile'> & { question: Question }) {
+  anonymousEnabled, fileBusyId, fileResponses, question, onAnalyzeFile, onGradeUploads, gradeProgress, analysisBusy,
+}: Pick<Props, 'anonymousEnabled' | 'fileBusyId' | 'fileResponses' | 'onAnalyzeFile' | 'onGradeUploads' | 'gradeProgress' | 'analysisBusy'> & { question: Question }) {
   const [expanded, setExpanded] = useState('')
 
   const submissions = useMemo(() => {
@@ -434,10 +438,17 @@ function UploadResults({
     <>
       <div className="upload-summary-row">
         <p className="muted">{drawn ? '已作答' : '已上傳'} {submissions.length} 人 · 已批改 {marked} 人</p>
-        <button className="ghost-button" disabled={zipping} type="button" onClick={() => void downloadAll()}>
-          {zipping ? <LoaderCircle className="spin" size={15} /> : <Download size={15} />}
-          {zipping ? `打包中 ${zipDone} / ${totalFiles}` : `下載全部（${totalFiles} 個檔案）`}
-        </button>
+        <div className="upload-summary-actions">
+          <button className="ghost-button" disabled={zipping || !totalFiles} type="button" onClick={() => void downloadAll()}>
+            {zipping ? <LoaderCircle className="spin" size={15} /> : <Download size={15} />}
+            {zipping ? `打包中 ${zipDone} / ${totalFiles}` : `下載全部（${totalFiles} 個檔案）`}
+          </button>
+          <button type="button"
+            disabled={Boolean(gradeProgress || fileBusyId || analysisBusy) || !fileResponses.some(item => ['pending', 'failed'].includes(item.analysis_status))}
+            onClick={() => onGradeUploads(question.id)}>
+            {gradeProgress ? `批改中 ${gradeProgress.done}/${gradeProgress.total}` : '一鍵批改'}
+          </button>
+        </div>
       </div>
       {zipError && <p className="error">{zipError}</p>}
       <ul className="file-list upload-answer-list">
@@ -458,7 +469,7 @@ function UploadResults({
                     type="button"
                     onClick={() => {
                       if (window.interactDesktop?.openSubmissionReview) {
-                        void window.interactDesktop.openSubmissionReview(question.session_id, question.id)
+                        void window.interactDesktop.openSubmissionReview(question.session_id, question.id, preview.id)
                         return
                       }
                       const at = plates.findIndex((plate) => plate.url === preview.file_url)
@@ -493,6 +504,8 @@ function UploadResults({
                 </div>
                 <div className="file-list-actions">
                   {files.filter((file) => file.file_url).map((file, fileIndex) => (
+                    <span key={file.id}>
+                    {window.interactDesktop?.openSubmissionReview && <button className="ghost-button" type="button" onClick={() => void window.interactDesktop?.openSubmissionReview(question.session_id, question.id, file.id)} aria-label={'放大檢視第 ' + (fileIndex + 1) + ' 份檔案'}><Maximize2 size={15} /></button>}
                     <a
                       className="ghost-button"
                       href={downloadHref(file.file_url as string, file.name)}
@@ -502,6 +515,7 @@ function UploadResults({
                     >
                       <Download size={15} />下載{files.length > 1 ? ` ${fileIndex + 1}` : ''}
                     </a>
+                    </span>
                   ))}
                   {lead.analysis_status !== 'unsupported' && (
                     <button disabled={busy} type="button" onClick={() => onAnalyzeFile(lead.id)}>
@@ -841,7 +855,9 @@ function HotspotResults(props: Props & { question: Question }) {
       </div>
       {question.prompt_text && <p className="detected-question">{question.prompt_text}</p>}
       <p className="muted">
-        已作答 {current.length} 人 · 共 {pins.length} 個標記
+        {question.hotspot_live && question.status === 'active'
+          ? '開啟放大檢視，查看學生的即時落點。'
+          : `已作答 ${current.length} 人 · 共 ${pins.length} 個標記`}
         {question.max_pins && question.max_pins > 1 ? `（每人最多 ${question.max_pins} 個）` : ''}
         {question.answer_round > 1 ? ` · 第 ${question.answer_round} 輪` : ''}
       </p>
@@ -855,13 +871,13 @@ function HotspotResults(props: Props & { question: Question }) {
       {expanded && screenshotUrl && createPortal(
         <div className="custom-quiz-review-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setExpanded(false) }}>
           <section aria-label="圖上點選放大檢視" aria-modal="true" className="hotspot-review-modal" role="dialog">
-            <header>
-              <h2>{question.prompt_text || question.title}</h2>
-              <button aria-label="關閉放大視窗" className="icon-button" title="關閉" type="button" onClick={() => setExpanded(false)}><X size={22} /></button>
-            </header>
-            <div className="hotspot-review-stage">
-              <HotspotImage alt="學生點選結果" imageUrl={screenshotUrl} pins={pins} />
-            </div>
+            <HotspotReview
+              key={question.id}
+              anonymousEnabled={anonymousEnabled}
+              onClose={() => setExpanded(false)}
+              questionId={question.id}
+              sessionId={question.session_id}
+            />
           </section>
         </div>,
         document.body,
@@ -958,6 +974,9 @@ export function QuestionResult(props: Props) {
             fileResponses={props.fileResponses}
             question={question}
             onAnalyzeFile={props.onAnalyzeFile}
+            onGradeUploads={props.onGradeUploads}
+            gradeProgress={props.gradeProgress}
+            analysisBusy={props.analysisBusy}
           />
         </section>
         <AiAnalysisPanel {...props} />
@@ -1052,9 +1071,7 @@ export function QuestionResult(props: Props) {
           </p>
         )}
         <p className="muted">已錄音 {answers.length} 人</p>
-        {question.status === 'active' ? (
-          <p className="muted">停止作答後會顯示個別 AI 評測與錄音播放器。</p>
-        ) : audioResponses.length ? (
+        {audioResponses.length ? (
           <div className="audio-result-list">
             {audioResponses.map((response, index) => {
               const result = response.analysis_json
@@ -1066,7 +1083,13 @@ export function QuestionResult(props: Props) {
                     <span className="muted">{response.analysis_status === 'success' ? '查看評測' : response.analysis_status === 'failed' ? '評測失敗' : '評測處理中'}</span>
                   </summary>
                   {response.signed_url && <audio controls preload="metadata" src={response.signed_url} />}
-                  {response.analysis_status === 'success' && result ? (
+                  {question.audio_ai_grading === false ? (
+                    <form onSubmit={event => {
+                      event.preventDefault()
+                      const value = new FormData(event.currentTarget).get('score')
+                      if (typeof value === 'string' && value.trim()) void props.onGradeRecording(question.id, response.id, Number(value))
+                    }}><label>教師評分 <input name="score" type="number" min={0} max={100} required defaultValue={response.score ?? ''} /></label> <button type="submit">儲存分數</button></form>
+                  ) : response.analysis_status === 'success' && result ? (
                     <>
                       <p className="audio-feedback-summary">{result.summary}</p>
                       <div className="audio-analysis-grid">
@@ -1074,6 +1097,7 @@ export function QuestionResult(props: Props) {
                         <div><strong>表達清晰度</strong><p>{result.clarity}</p></div>
                         <div><strong>完成度</strong><p>{result.completeness}</p></div>
                       </div>
+                      <PronunciationFeedback analysis={result} />
                       <div className="audio-feedback-section"><strong>做得好的地方</strong><ul>{result.strengths.map((item) => <li key={item}>{item}</li>)}</ul></div>
                       <div className="audio-feedback-section"><strong>改善建議</strong><ul>{result.improvements.map((item) => <li key={item}>{item}</li>)}</ul></div>
                       <details><summary>查看辨識內容</summary><p>{result.transcript || '未辨識到語音內容'}</p></details>

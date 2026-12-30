@@ -463,6 +463,23 @@ h2 {
   padding-top: 58px;
 }
 
+.desktop-shell .center-page.presenter-new-page {
+  padding-block: 56px 16px;
+}
+
+.presenter-new-page .form-panel {
+  gap: 16px;
+  padding-block: 24px;
+}
+
+.presenter-new-page .app-credit {
+  margin-top: 8px;
+}
+
+.presenter-new-page .app-update-version button {
+  min-height: 24px;
+}
+
 .desktop-shell .presenter-page {
   display: grid;
   gap: 10px;
@@ -698,6 +715,81 @@ h2 {
 }
 
 /* Keep the title and window buttons within the QR card at narrow widths. */
+.qr-expand-button {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  min-height: 30px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+}
+
+.qr-expand-button:hover {
+  background: var(--track);
+}
+
+.join-display {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: clamp(8px, 2vh, 24px);
+  min-width: 0;
+  height: 100dvh;
+  padding: clamp(14px, 3vw, 40px);
+  background: #fff;
+  color: #172033;
+}
+
+.join-display-heading {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: start;
+  gap: 12px;
+}
+
+.join-display-heading h1 {
+  grid-column: 2;
+  margin: 0;
+  text-align: center;
+  font-size: clamp(18px, 3.3vw, 48px);
+}
+
+.join-display-heading button {
+  justify-self: end;
+  min-width: max-content;
+}
+
+.join-display-code {
+  display: grid;
+  place-items: center;
+  container-type: size;
+}
+
+.join-display-code svg {
+  display: block;
+  width: min(100cqw, 100cqh);
+  height: auto;
+}
+
+.join-display-url {
+  margin: 0;
+  text-align: center;
+  font-size: clamp(32px, 5vw, 72px);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+/* The collapsed window is 194px wide (CONTROL_COLLAPSED in electron/main.cjs),
+   leaving the heading 166px — and the icon, 加入場次 and two 32px buttons want
+   180. Nothing in the row was allowed to shrink, so it overflowed to the right
+   and the buttons spilled out of the card. Letting the title give way keeps them
+   inside; the small inset then holds them clear of the 16px corner. */
 .qr-window-actions {
   -webkit-app-region: no-drag;
   align-items: center;
@@ -2057,35 +2149,54 @@ h2 {
   gap: 9px;
 }
 
-.quiz-choice-list label {
+.quiz-choice-option {
   align-items: center;
   border: 1px solid var(--border);
   border-radius: 13px;
+  display: flex;
+  gap: 8px;
+  padding: 8px 12px;
+}
+
+.quiz-choice-option label {
+  align-items: center;
   cursor: pointer;
   display: flex;
-  gap: 10px;
-  padding: 12px 14px;
+  flex: 1;
+  gap: 7px;
+  min-width: 0;
+  padding-block: 4px;
 }
 
-.quiz-choice-list input[type='radio'] {
+.quiz-choice-option label input:is([type='radio'], [type='checkbox']) {
   accent-color: var(--primary);
-  flex: 0 0 20px;
-  height: 20px;
-  min-height: 20px;
+  flex: none;
+  font: inherit;
+  height: 1em;
+  min-height: 0;
   margin: 0;
   padding: 0;
-  width: 20px;
+  width: 1em;
 }
 
-.quiz-choice-list label > span {
-  flex: 1 1 auto;
+.quiz-choice-option label > span {
   line-height: 1.45;
   min-width: 0;
 }
 
-.quiz-choice-list label.selected {
+.quiz-choice-option.selected {
   background: var(--primary-soft);
   border-color: var(--primary);
+}
+
+.quiz-choice-option.has-other label {
+  flex: none;
+  max-width: 55%;
+}
+
+.quiz-other-input {
+  flex: 1;
+  min-width: 0;
 }
 
 .option-edit-row {
@@ -2691,6 +2802,7 @@ h2 {
 .audio-feedback-heading h3,
 .audio-feedback-heading p,
 .audio-feedback-summary,
+.audio-analysis-grid dd,
 .audio-analysis-grid p,
 .audio-feedback-section ul {
   margin: 0;
@@ -2713,6 +2825,7 @@ h2 {
   padding: 8px 10px;
 }
 
+.audio-analysis-grid dt,
 .audio-analysis-grid strong,
 .audio-feedback-section > strong {
   color: var(--primary-dark);
@@ -2721,6 +2834,7 @@ h2 {
   margin-bottom: 3px;
 }
 
+.audio-analysis-grid dd,
 .audio-analysis-grid p,
 .audio-feedback-section li,
 .audio-response-card details,
@@ -4128,6 +4242,24 @@ h2 {
   overflow-wrap: anywhere;
 }
 
+.file-download-option {
+  align-items: center;
+  align-self: flex-start;
+  display: inline-flex;
+  gap: 0.35em;
+}
+
+.file-download-option input[type="checkbox"] {
+  accent-color: var(--primary);
+  flex: none;
+  font: inherit;
+  width: 1em;
+  height: 1em;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+}
+
 .file-list-actions {
   display: flex;
   flex-wrap: wrap;
@@ -4370,6 +4502,11 @@ h2 {
   border: none;
   box-shadow: none;
   max-width: none;
+}
+
+.app-credit-footer {
+  display: grid;
+  gap: 4px;
 }
 
 .app-credit {
@@ -5598,7 +5735,7 @@ h2 {
   border-radius: 22px;
   box-shadow: 0 28px 90px rgb(24 34 58 / 35%);
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
   height: 88vh;
   overflow: hidden;
   width: 88vw;
@@ -5608,7 +5745,7 @@ h2 {
   align-items: center;
   border-bottom: 1px solid var(--border);
   display: flex;
-  gap: 18px;
+  gap: 12px;
   justify-content: space-between;
   padding: 16px 20px;
 }
@@ -5644,19 +5781,18 @@ h2 {
   width: auto;
 }
 
-/* No object-fit: with both axes capped and neither dimension forced, the aspect
-   ratio is already preserved and object-fit would never engage. Leaving it in
-   read as if it were what did the fitting.
-   The height cap is the modal minus its header and padding rather than a round
-   number of vh: 78vh was a few pixels taller than the space it had to fit in, so
-   a tall screenshot was clipped along the bottom by the frame's overflow. */
+/* Size the image against the actual stage after the toolbar and score list
+   have taken their space. The image keeps its aspect ratio on both axes. */
+.hotspot-review-stage {
+  container-type: size;
+}
+
 .hotspot-review-stage .hotspot-image {
-  max-height: calc(88vh - 116px);
+  max-height: 100cqh;
   max-width: 100%;
   width: auto;
 }
 
-/* The standalone desktop window: same stage, but it is the whole window. */
 .hotspot-review-window {
   background: var(--surface);
   display: grid;
@@ -5669,13 +5805,13 @@ h2 {
   align-items: center;
   border-bottom: 1px solid var(--border);
   display: flex;
-  gap: 18px;
+  gap: 12px;
   justify-content: space-between;
   padding: 14px 20px;
   -webkit-app-region: drag;
 }
 
-.hotspot-review-window > header h1 {
+.hotspot-review-window > header h2 {
   font-size: 1.1rem;
   margin: 0;
 }
@@ -5685,16 +5821,102 @@ h2 {
   -webkit-app-region: no-drag;
 }
 
-.hotspot-review-window > .muted,
-.hotspot-review-window > .error {
-  margin: 10px 20px 0;
+.hotspot-review-tools {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 20px;
 }
 
-/* The standalone window is the full viewport and carries a second line above the
-   picture, so it subtracts more than the modal does. */
-.hotspot-review-window .hotspot-review-stage .hotspot-image {
-  max-height: calc(100vh - 160px);
+.hotspot-review-tools p {
+  margin: 0;
 }
+
+.hotspot-review-body {
+  display: flex;
+  min-height: 0;
+}
+
+.hotspot-review-body .hotspot-review-stage {
+  flex: 1;
+  min-width: 0;
+}
+
+.hotspot-review-scores {
+  min-width: 0;
+  border-inline-start: 1px solid var(--border);
+  overflow: auto;
+  padding: 12px;
+  width: min(260px, 36%);
+}
+
+.hotspot-review-scores ol,
+.hotspot-review-scores ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.hotspot-review-scores li {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.hotspot-review-scores button {
+  min-height: 32px;
+  padding: 4px 8px;
+}
+
+.hotspot-review-scores button[aria-pressed="true"] {
+  outline: 2px solid var(--primary);
+}
+
+.hotspot-area-number {
+  background: #bc7100;
+  border-radius: 0 0 4px;
+  color: #fff;
+  font-size: 0.75rem;
+  line-height: 1.4;
+  padding: 0 5px;
+  pointer-events: none;
+  position: absolute;
+}
+
+.hotspot-frame.is-answerable .hotspot-pin.is-movable {
+  cursor: grab;
+  touch-action: none;
+}
+
+.hotspot-frame:has(.hotspot-areas.is-drawing) .hotspot-pin {
+  pointer-events: none;
+}
+
+.hotspot-areas {
+  inset: 0;
+  height: 100%;
+  pointer-events: none;
+  position: absolute;
+  width: 100%;
+}
+
+.hotspot-areas.is-drawing {
+  cursor: crosshair;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.hotspot-areas rect {
+  fill: rgb(255 205 74 / 24%);
+  stroke: #bc7100;
+  stroke-width: 2px;
+}
+
+
 /* 排序題 in its own window. The panel caps the tiles hard because it also has
    to hold the question, the rate, the key editor and every submission in a
    column a few hundred pixels wide; here the same tiles get the width to be
@@ -5943,7 +6165,6 @@ h2 {
   border-color: var(--primary);
 }
 
-/* 已上傳 N 人 on one side, 下載全部 on the other. */
 .upload-summary-row {
   align-items: center;
   display: flex;
@@ -5954,6 +6175,13 @@ h2 {
 
 .upload-summary-row p {
   margin: 0;
+}
+
+.upload-summary-actions {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 /* 拖曳排序 (SortableJS). One list serves 排序題 and 配對題 alike: ordering drags
    the items themselves, matching keeps the prompts still on the left and drags
@@ -7361,7 +7589,6 @@ h2 {
 .camera-poll-modal { width: min(900px, calc(100vw - 2rem)); max-height: 92vh; overflow: auto; }
 .camera-poll-preview-wrap { display: grid; gap: 1rem; justify-items: center; position: relative; }
 .camera-poll-preview { width: 100%; max-height: 58vh; object-fit: contain; border-radius: 18px; background: #0f172a; }
-.settings-camera-preview { width: min(100%, 420px); max-height: 220px; object-fit: contain; border-radius: 14px; background: #0f172a; }
 .camera-poll-countdown { position: absolute; inset: 20% auto auto 50%; transform: translateX(-50%); color: white; font-size: clamp(5rem, 18vw, 12rem); text-shadow: 0 5px 25px #000; }
 .camera-poll-legend { display: flex; flex-wrap: wrap; gap: .55rem; justify-content: center; }
 .camera-poll-legend span { padding: .5rem .75rem; background: var(--soft-purple, #eef0ff); border-radius: 999px; }
@@ -7464,4 +7691,138 @@ label.group-dispatch-option { display: inline-flex; align-items: center; gap: .4
   padding: .3rem .55rem;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
+}
+
+.app-update-version {
+  margin: 0;
+  text-align: center;
+}
+
+.app-update-version button {
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.76rem;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.app-update {
+  display: grid;
+  gap: 16px;
+  max-height: 90vh;
+  overflow: auto;
+}
+
+.app-update::backdrop {
+  background: rgb(23 22 26 / 62%);
+}
+
+.app-update-authorization {
+  display: grid;
+  gap: 10px;
+  justify-items: start;
+}
+
+.roster-group-award { width: 6rem; margin-left: auto; }
+.roster-device-link { display: inline-flex; padding: .2rem; background: transparent; color: inherit; border: 0; }
+
+.survey-description { white-space: pre-line; }
+.survey-section { margin-block: 0 0.5rem; }
+.survey-matrix { overflow-x: auto; }
+.survey-matrix table { width: 100%; border-collapse: collapse; }
+.survey-matrix th, .survey-matrix td { padding: 0.4rem; border: 1px solid var(--border); text-align: center; }
+.survey-matrix th[scope="row"] { text-align: left; }
+.survey-matrix td label { display: grid; min-height: 32px; place-items: center; cursor: pointer; }
+.survey-matrix input[type="radio"] { width: 1rem; height: 1rem; min-height: 0; margin: 0; padding: 0; }
+.original-exam-preview img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 8px auto;
+}
+
+.original-exam-preview fieldset {
+  min-width: 0;
+  margin-block: 12px;
+}
+
+.original-exam-preview fieldset label {
+  display: grid;
+  margin-block: 6px;
+}
+
+.original-exam-passage p,
+.original-exam-preview fieldset p {
+  white-space: pre-wrap;
+}
+
+.original-exam-figure {
+  position: relative;
+  width: min(100%, 520px);
+  margin-block: 8px;
+  overflow: hidden;
+}
+
+.original-exam-figure img {
+  position: absolute;
+  max-width: none;
+  height: auto;
+  margin: 0;
+}
+.exam-visual-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: .5rem;
+}
+
+.exam-visual-actions label {
+  flex: 1 1 7rem;
+}
+
+.exam-slot-editor {
+  border-top: 1px solid var(--border);
+  padding-top: .75rem;
+}
+
+.original-exam-preview .exam-slot-editor label.multi-select-setting {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+}
+
+.exam-slot-editor label.multi-select-setting input {
+  width: 1em;
+  height: 1em;
+  min-height: 0;
+  margin: 0;
+}
+
+.exam-region-canvas {
+  position: relative;
+  touch-action: none;
+  cursor: crosshair;
+  user-select: none;
+}
+
+.exam-region-canvas img {
+  display: block;
+  width: 100%;
+  margin: 0;
+  pointer-events: none;
+}
+
+.exam-region-canvas span {
+  position: absolute;
+  border: 2px solid #5757dd;
+  background: #5757dd22;
+  pointer-events: none;
+}
+
+.exam-region-canvas span.is-replacing {
+  border-color: #16866a;
+}
+
+.exam-optional-workings {
+  margin-top: .65rem;
 }

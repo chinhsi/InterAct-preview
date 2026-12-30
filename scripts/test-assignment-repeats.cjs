@@ -4,7 +4,11 @@ const vm = require('node:vm')
 const ts = require('typescript')
 const { createHash, randomUUID: uuid } = require('node:crypto')
 const compile = source => ts.transpile(source, { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX })
-function load(file) { const exports = {}; vm.runInNewContext(compile(fs.readFileSync(file, 'utf8')), { exports }); return exports }
+function load(file, loadDependency) {
+  const exports = {}
+  vm.runInNewContext(compile(fs.readFileSync(file, 'utf8')), { exports, require: loadDependency })
+  return exports
+}
 async function main() {
   const { pendingAssignment } = load('src/lib/assignmentProgress.ts')
   const progress = { questionId: 'q', type: 'poll', status: 'active', expectedIds: ['a', 'b', 'b'], submittedIds: ['a', 'removed'], round: 1 }
@@ -17,6 +21,25 @@ async function main() {
   assert.equal(rows.length, 2); assert.equal(rows.find(r => r.participant_id === 'a').submitted_at, '2')
   assert.ok(rows.every(r => r.question_id === 'q1'))
   assert.equal(scoring.latest([{ question_id: 'q2', participant_id: 'a', submitted_at: '2' }, { question_id: 'q2', participant_id: 'a', submitted_at: '3' }]).length, 2, 'Multi-page uploads stay together')
+  const { participationRows } = load('src/lib/participation.ts', () => ({ repeatScoring }))
+  const hotspots = [
+    { id: 'q1', type: 'hotspot', hotspot_live: true, created_at: '1' },
+    { id: 'q2', type: 'hotspot', hotspot_live: true, repeat_root_id: 'q1', repeat_number: 2, created_at: '2' },
+  ]
+  const input = {
+    participants: [{ id: 'a', joined_at: '2026-12-06T10:00:00Z', last_seen_at: '2026-12-06T10:01:00Z' }],
+    endedAt: '2026-12-06T10:01:00Z',
+    questions: hotspots,
+    messages: [],
+    quizAttempts: [],
+  }
+  const firstPins = { question_id: 'q1', participant_id: 'a', is_correct: null, submitted_at: '1', hotspot_score: 4 }
+  const nextPins = { ...firstPins, question_id: 'q2', submitted_at: '2', hotspot_score: 2 }
+  assert.equal(participationRows({ ...input, answers: [{ ...firstPins, hotspot_score: null }] })[0].score, 0)
+  assert.equal(participationRows({ ...input, answers: [firstPins] })[0].score, 4)
+  const [total] = participationRows({ ...input, answers: [firstPins, nextPins] })
+  assert.equal(total.score, 2, 'The latest round contributes its question score directly to the total')
+  assert.equal(total.answerCount, 1)
   const { renderToStaticMarkup } = require('react-dom/server')
   function component(file, name) {
     const exports = {}; vm.runInNewContext(compile(fs.readFileSync(file, 'utf8')), { exports, require: name => name === '../lib/edition' ? { isPlusEdition: true } : require(name), window: {} }); return exports[name]
@@ -64,7 +87,22 @@ async function main() {
   const groupsSql = fs.readFileSync('supabase/migrations/20261204013830_classroom_group_self_selection.sql', 'utf8')
   const writtenSql = fs.readFileSync('supabase/migrations/20261202015559_written_question_grading.sql', 'utf8')
   const schema = fs.readFileSync('supabase/schema.sql', 'utf8').replaceAll('\r','')
-  for (const migration of [sql.replace("and (type<>'board' or source.type='board');", "and type<>'board';"), boardsSql, writtenSql, groupedSql, groupsSql]) assert.ok(schema.includes(migration.replaceAll('\r','').trim()))
+  // The self-host schema inlines the later pause migration into grouped repeats.
+  const prePauseSchema = schema
+    .replace('alter table public.questions add column if not exists hotspot_pins_paused boolean not null default false;\n', '')
+    .replace('  q.hotspot_pins_paused:=false;\n', '')
+  for (const migration of [sql.replace("and (type<>'board' or source.type='board');", "and type<>'board';"), boardsSql, writtenSql, groupedSql, groupsSql]) {
+    assert.ok(prePauseSchema.includes(migration.replaceAll('\r','').trim()))
+  }
+  const pauseSql = fs.readFileSync('supabase/migrations/20261222154748_pause_live_hotspot_pins.sql', 'utf8').replaceAll('\r','')
+  assert.ok(schema.includes(pauseSql.split('\n')[0]))
+  for (const name of ['repeat_assignment', 'save_hotspot_pins']) {
+    const signature = `create or replace function public.${name}(`
+    const start = pauseSql.indexOf(signature)
+    const end = pauseSql.indexOf('$$;', start) + 3
+    assert.ok(start >= 0 && end > start)
+    assert.ok(schema.slice(schema.lastIndexOf(signature)).startsWith(pauseSql.slice(start, end)), name)
+  }
   if (process.env.INTERACT_PGLITE) {
     const { PGlite } = require(process.env.INTERACT_PGLITE)
     const db = new PGlite()

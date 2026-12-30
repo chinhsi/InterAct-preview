@@ -1,7 +1,7 @@
 import { ParticipantGroupChoice } from '../components/ParticipantGroupChoice'
 import type { ClassroomGroupState } from '../types'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { classroomChanges, createClassroomReconnect } from '../lib/classroomBroadcast'
+import { classroomChanges, classroomSessionProbeDelay, createClassroomReconnect } from '../lib/classroomBroadcast'
 import { screenDispatchQuestion, supportingScreenQuestion } from '../lib/screenDispatch'
 import { classroomRetryDelay, createClassroomReadCache } from '../lib/classroomReadCache'
 import type { FormEvent } from 'react'
@@ -182,19 +182,40 @@ export function ParticipantPage() {
     void loadAll()
   }
 
+  const syncDeviceIdentity = useCallback((replacementId: unknown) => {
+    if (typeof replacementId !== 'string' || replacementId === participantId) return
+    if (localStorage.getItem(`interact_participant_${sessionId}`) === participantId) {
+      localStorage.setItem(`interact_participant_${sessionId}`, replacementId)
+    }
+    window.location.reload()
+  }, [participantId, sessionId])
+
+  useEffect(() => {
+    if (!isSupabaseConfigured || !participantId || !participantToken || !pageVisible) return
+    let active = true
+    void requireSupabase().functions.invoke('participant-action', {
+      body: { action: 'sync_device_identity', sessionId, participantId, participantToken },
+    }).then(({ data }) => {
+      if (active) syncDeviceIdentity(data?.replacementParticipantId)
+    })
+    return () => { active = false }
+  }, [pageVisible, participantId, participantToken, sessionId, syncDeviceIdentity])
+
   // Presence in the channel is live-only; this is what the report reads later.
   useEffect(() => {
     if (session?.status !== 'active' || !participant?.id || !participantToken) return
     return trackParticipantPresence({ sessionId, participantId: participant.id, participantToken,
       captureRevision: participantRevision.current.current,
+      onIdentityChange: syncDeviceIdentity,
       onParticipantState: (state, revision) => {
         if (state.session_id !== sessionId || handMutation.current || !participantRevision.current.accepts(revision)) return
+        if (state.hand_raised_at === participantRef.current?.hand_raised_at) return
         readCache.current.invalidate('participants')
         participantRevision.current.changed()
         setParticipant(current => current ? { ...current, ...state } : current)
       },
     })
-  }, [participant?.id, participantToken, session?.status, sessionId])
+  }, [participant?.id, participantToken, session?.status, sessionId, syncDeviceIdentity])
   const localizedSummary = locale === 'en' ? sessionSummary?.translations?.en || sessionSummary : sessionSummary
   const participantName = participant?.name || localStorage.getItem(`interact_name_${sessionId}`) || ''
 
@@ -224,17 +245,18 @@ export function ParticipantPage() {
     // A successful empty session read means it is gone. Cascaded participant
     // reads may fail too, but must not hide this result behind the error guard.
     if (!initial[0].error && !initial[0].data) { markSessionGone(); return }
-    if (initial.some((result) => result.error)) return
-    const [{ data: sessionData }, { data: participantData }, { data: exitTicketData }, { data: sharedContentData }, { data: buzzerData }, { data: allQuestions }, { data: allAnswers }] = initial
-    if (requestId !== loadSequence.current) return
+    if (initial[0].error) return
+    const [{ data: sessionData }, profile, ticket, shared, buzzer, questionRows, answerRows] = initial
     const nextSession = sessionData as Session | null
     setSession(nextSession)
     setSessionChecked(true)
-    if (!handMutation.current && participantRevision.current.accepts(participantReadRevision)) setParticipant(participantData as Participant | null)
-    setExitTicket((exitTicketData as ExitTicket | null) || null)
-    setSharedContents((sharedContentData || []) as SharedContent[])
-    setBuzzerEvent((buzzerData as BuzzerSessionEvent | null) || null)
-    const participantAnswers = (allAnswers || []) as Answer[]
+    if (!profile.error && !handMutation.current && participantRevision.current.accepts(participantReadRevision)) setParticipant(profile.data as Participant | null)
+    if (!ticket.error) setExitTicket((ticket.data as ExitTicket | null) || null)
+    if (!shared.error) setSharedContents((shared.data || []) as SharedContent[])
+    if (!buzzer.error) setBuzzerEvent((buzzer.data as BuzzerSessionEvent | null) || null)
+    if (questionRows.error || answerRows.error) return
+    const allQuestions = questionRows.data
+    const participantAnswers = (answerRows.data || []) as Answer[]
     const canSeeQuestion = (item: Question) => !item.target_participant_ids || item.target_participant_ids.includes(participantId)
     const questions = ((allQuestions || []) as Question[]).filter(canSeeQuestion)
     const boards = questions.filter(item => item.type === 'board')
@@ -301,7 +323,9 @@ export function ParticipantPage() {
       if (supporting?.screenshot_id) {
         const { data, error } = await read(`screenshots:${supporting.screenshot_id}`, () => supabase.from('screenshots').select('*').eq('id', supporting.screenshot_id!).single())
         if (requestId !== loadSequence.current) return
-        if (!error) setSupportingScreen(data as Screenshot | null)
+        setSupportingScreen(current => error
+          ? (current?.id === supporting.screenshot_id ? current : null)
+          : data as Screenshot | null)
       } else setSupportingScreen(null)
       // The initial snapshot already includes every answer and every round.
       const answerData = participantAnswers.filter(item => item.question_id === visibleQuestion?.id)
@@ -317,7 +341,7 @@ export function ParticipantPage() {
       }
 
       if (nextQuestion && ['pronunciation', 'oral_response'].includes(nextQuestion.type) && participantToken) {
-        const { data: recordingData } = await supabase.functions.invoke('participant-action', {
+        const { data: recordingData, error: recordingError } = await read(`answers:audio:${nextQuestion.id}`, () => supabase.functions.invoke('participant-action', {
           body: {
             action: 'get_recording_result',
             sessionId,
@@ -325,17 +349,19 @@ export function ParticipantPage() {
             participantToken,
             questionId: nextQuestion.id,
           },
-        })
+        }), 15_000)
         if (requestId !== loadSequence.current) return
-        setAudioResponse((recordingData?.response as AudioResponse | null) || null)
+        setAudioResponse(current => recordingError
+          ? (current?.question_id === nextQuestion.id ? current : null)
+          : (recordingData?.response as AudioResponse | null) || null)
       } else {
         setAudioResponse(null)
       }
 
       if (nextQuestion?.type === 'custom_quiz' && participantToken) {
-        const { data: loadedQuiz, error: quizError } = await supabase.functions.invoke('participant-action', {
+        const { data: loadedQuiz, error: quizError } = await read(`answers:quiz:${nextQuestion.id}`, () => supabase.functions.invoke('participant-action', {
           body: { action: 'get_custom_quiz', sessionId, participantId, participantToken, questionId: nextQuestion.id },
-        })
+        }), 15_000)
         if (requestId !== loadSequence.current) return
         if (quizError) {
           // Keep an already loaded form mounted: a transient refresh failure
@@ -362,9 +388,11 @@ export function ParticipantPage() {
       }
 
       if (nextQuestion?.screenshot_id) {
-        const { data } = await read(`screenshots:${nextQuestion.screenshot_id}`, () => supabase.from('screenshots').select('*').eq('id', nextQuestion.screenshot_id!).single())
+        const { data, error } = await read(`screenshots:${nextQuestion.screenshot_id}`, () => supabase.from('screenshots').select('*').eq('id', nextQuestion.screenshot_id!).single())
         if (requestId !== loadSequence.current) return
-        setScreenshot(data as Screenshot | null)
+        setScreenshot(current => error
+          ? (current?.id === nextQuestion.screenshot_id ? current : null)
+          : data as Screenshot | null)
       } else {
         setScreenshot(null)
       }
@@ -471,6 +499,20 @@ export function ParticipantPage() {
     return () => window.clearTimeout(timer)
   }, [loadAll, pageVisible])
 
+  const liveHotspotId = question?.hotspot_live ? question.id : undefined
+  useEffect(() => {
+    if (!liveHotspotId || !participantId || !pageVisible) return
+    const supabase = requireSupabase()
+    const channel = supabase.channel(`hotspot:${liveHotspotId}`)
+      .on('broadcast', { event: 'refresh' }, message => {
+        if (message.payload?.scored !== true) return
+        readCache.current.invalidate('answers')
+        void loadAll()
+      })
+      .subscribe()
+    return () => { void supabase.removeChannel(channel) }
+  }, [liveHotspotId, pageVisible, participantId, loadAll])
+
   const quizWaiting = quizData?.attempt?.status === 'grading'
     || question?.type === 'custom_quiz' && !quizData && (!quizLoadError || quizLoadRetryable)
   useEffect(() => {
@@ -480,7 +522,12 @@ export function ParticipantPage() {
     const started = Date.now()
     const delay = () => Math.max(quizLoadError ? 10_000 : 0, classroomRetryDelay(Date.now() - started))
     const poll = async () => {
-      try { if (active && navigator.onLine !== false) await loadAll() }
+      try {
+        if (active && navigator.onLine !== false) {
+          readCache.current.invalidate('answers:quiz')
+          await loadAll()
+        }
+      }
       catch { /* The next bounded retry or Realtime event recovers. */ }
       finally { if (active) timer = setTimeout(poll, delay()) }
     }
@@ -489,13 +536,18 @@ export function ParticipantPage() {
   }, [loadAll, liveSessionId, pageVisible, participantToken, question?.id, quizWaiting, quizLoadError])
 
   const audioWaiting = Boolean(question && ['pronunciation', 'oral_response'].includes(question.type)
-    && (audioBusy || audioResponse?.analysis_status === 'pending'))
+    && question.audio_ai_grading !== false && (audioBusy || audioResponse?.analysis_status === 'pending'))
   useEffect(() => {
     if (!pageVisible || !participantToken || !audioWaiting) return
     let active = true
     let timer: ReturnType<typeof setTimeout>
     const poll = async () => {
-      try { if (active && navigator.onLine !== false) await loadAll() }
+      try {
+        if (active && navigator.onLine !== false) {
+          readCache.current.invalidate('answers:audio')
+          await loadAll()
+        }
+      }
       catch { /* A later retry recovers a lost grading notification. */ }
       finally { if (active) timer = setTimeout(poll, 5000 + Math.random() * 3000) }
     }
@@ -511,6 +563,8 @@ export function ParticipantPage() {
   // They coalesce into one reload, and the jitter spreads the herd across a
   // two-second window rather than stacking it on one tick.
   const reloadTimer = useRef<number | null>(null)
+  const sessionRealtimeReady = useRef(false)
+  const rescheduleSessionProbe = useRef<(() => void) | null>(null)
   const classroomReconnect = useRef<ReturnType<typeof createClassroomReconnect> | null>(null)
   const scheduleLoad = useCallback(() => {
     if (reloadTimer.current !== null) return
@@ -544,6 +598,7 @@ export function ParticipantPage() {
   useEffect(() => {
     if (!isSupabaseConfigured || !pageVisible || !sessionId || sessionGone) return
     const supabase = requireSupabase()
+    let active = true
     // Keep lifecycle events after class ends. DELETE cannot rely on a row
     // filter unless replica identity is FULL; match its primary key locally.
     const channel = supabase.channel(`participant-session:${sessionId}:${participantId}`)
@@ -551,15 +606,27 @@ export function ParticipantPage() {
       .on('postgres_changes', { event: 'DELETE', schema: 'interact', table: 'sessions' }, payload => {
         if (payload.old?.id === sessionId) markSessionGone()
       })
-      .subscribe(status => { if (status === 'SUBSCRIBED') classroomReconnect.current?.subscribed() })
-    return () => { void supabase.removeChannel(channel) }
+      .subscribe(status => {
+        if (!active) return
+        const ready = status === 'SUBSCRIBED'
+        if (ready !== sessionRealtimeReady.current) {
+          sessionRealtimeReady.current = ready
+          rescheduleSessionProbe.current?.()
+        }
+        if (ready) classroomReconnect.current?.subscribed()
+      })
+    return () => { active = false; sessionRealtimeReady.current = false; void supabase.removeChannel(channel) }
   }, [markSessionGone, pageVisible, participantId, scheduleLoad, sessionGone, sessionId])
 
   useEffect(() => {
     if (!isSupabaseConfigured || !liveSessionId || !participantId) return
     const supabase = requireSupabase()
     const channel = classroomChanges(supabase, sessionId, participantId, broadcastSync)
-      .on('postgres_changes', { event: '*', schema: 'interact', table: 'questions', filter: `session_id=eq.${sessionId}` }, () => { readCache.current.invalidate('questions'); scheduleLoad() })
+      .on('postgres_changes', { event: '*', schema: 'interact', table: 'questions', filter: `session_id=eq.${sessionId}` }, () => {
+        readCache.current.invalidate('questions')
+        readCache.current.invalidate('answers')
+        scheduleLoad()
+      })
       .on('postgres_changes', { event: '*', schema: 'interact', table: 'answers', filter: `participant_id=eq.${participantId}` }, () => { readCache.current.invalidate('answers'); scheduleLoad() })
       .on('postgres_changes', { event: '*', schema: 'interact', table: 'screenshots', filter: `session_id=eq.${sessionId}` }, () => { readCache.current.invalidate('screenshots'); scheduleLoad() })
       .on('postgres_changes', { event: '*', schema: 'interact', table: 'exit_tickets', filter: `participant_id=eq.${participantId}` }, () => { readCache.current.invalidate('exit_tickets'); scheduleLoad() })
@@ -572,6 +639,11 @@ export function ParticipantPage() {
       .on('postgres_changes', { event: 'UPDATE', schema: 'interact', table: 'participants', filter: `id=eq.${participantId}` }, (payload) => {
         const row = payload.new as Participant
         if (row?.id !== participantId || row.session_id !== sessionId) return
+        if (row.identity_separated && !participantRef.current?.identity_separated && participantToken) {
+          void supabase.functions.invoke('participant-action', {
+            body: { action: 'sync_device_identity', sessionId, participantId, participantToken },
+          }).then(({ data }) => syncDeviceIdentity(data?.replacementParticipantId))
+        }
         readCache.current.invalidate('participants')
         participantRevision.current.changed()
         setParticipant((current) => (current ? { ...current, ...row } : current))
@@ -600,7 +672,7 @@ export function ParticipantPage() {
     return () => {
       supabase.removeChannel(channel)
     }
-  }, [broadcastSync, loadAll, liveSessionId, participantId, refreshParticipantRow, scheduleLoad, sessionId])
+  }, [broadcastSync, loadAll, liveSessionId, participantId, participantToken, refreshParticipantRow, scheduleLoad, sessionId, syncDeviceIdentity])
 
   // Realtime is the fast path. A small, jittered probe recovers a missed
   // dispatch/switch event without reloading the whole lesson on every tick.
@@ -629,8 +701,17 @@ export function ParticipantPage() {
       } catch { /* Keep the last known class during a network failure. */ }
       finally { checking = false }
     }
-    const timer = window.setInterval(() => void check(), 20_000 + Math.random() * 10_000)
-    return () => { active = false; window.clearInterval(timer) }
+    let timer: number | undefined
+    const scheduleProbe = () => {
+      window.clearTimeout(timer)
+      timer = window.setTimeout(() => {
+        timer = undefined
+        void check().finally(() => { if (active && timer === undefined) scheduleProbe() })
+      }, classroomSessionProbeDelay(sessionRealtimeReady.current))
+    }
+    rescheduleSessionProbe.current = scheduleProbe
+    scheduleProbe()
+    return () => { active = false; rescheduleSessionProbe.current = null; window.clearTimeout(timer) }
   }, [markSessionGone, pageVisible, participantId, scheduleLoad, session?.status, sessionGone, sessionId])
 
   useEffect(() => {
@@ -655,13 +736,15 @@ export function ParticipantPage() {
     messageSending.current = true
     setMessageBusy(true)
     try {
-      const { error: sendError } = await requireSupabase().from('messages').insert({
+      const send = requireSupabase().from('messages').insert({
         session_id: sessionId,
         participant_id: participant.id,
         participant_name: participant.name,
         content,
         anonymous_at_display: session?.anonymous_enabled ?? true,
       })
+      if (participantToken) send.setHeader('x-interact-participant-token', participantToken)
+      const { error: sendError } = await send
       if (sendError) throw sendError
       setMessage(current => current.trim() === content ? '' : current)
     } catch (err) {
@@ -707,7 +790,7 @@ export function ParticipantPage() {
         answer_text: isShortAnswer ? singleValue : null,
         round: question.answer_round,
       }).select('*').single()
-      if (question.target_participant_ids && participantToken) insert.setHeader('x-interact-participant-token', participantToken)
+      if (participantToken) insert.setHeader('x-interact-participant-token', participantToken)
       const { data, error: insertError } = await insert
       if (insertError) throw insertError
       readCache.current.invalidate('answers')
@@ -737,6 +820,23 @@ export function ParticipantPage() {
     } finally {
       setOrderedBusy(false)
     }
+  }
+
+  async function uploadQuizHandwriting(itemId: string, image: File) {
+    if (!participant || !participantToken || question?.type !== 'custom_quiz') throw new Error('找不到原卷作答權限。')
+    if (image.size > 5 * 1024 * 1024) throw new Error('手寫圖片超過 5 MB，請縮小照片後再試。')
+    const supabase = requireSupabase()
+    const { data, error } = await supabase.functions.invoke('participant-action', {
+      body: { action: 'prepare_quiz_handwriting', sessionId, participantId: participant.id, participantToken,
+        questionId: question.id, itemId, mimeType: image.type },
+    })
+    if (error || !data?.storagePath || !data?.uploadToken) {
+      throw new Error(error ? await participantFunctionMessage(error, '無法準備手寫圖片上傳。') : '無法準備手寫圖片上傳。')
+    }
+    const { error: uploadError } = await supabase.storage.from('interact-exam-answers')
+      .uploadToSignedUrl(data.storagePath, data.uploadToken, image, { contentType: image.type })
+    if (uploadError) throw new Error(uploadError.message || '手寫圖片上傳失敗。')
+    return String(data.storagePath)
   }
 
   async function submitCustomQuiz(answers: QuizSubmission) {
@@ -1099,7 +1199,7 @@ export function ParticipantPage() {
       {(question?.type === 'file_upload' || question?.type === 'drawing') && participant && participantToken && (
         <ParticipantFileUpload
           active={question.status === 'active'}
-          imageUrl={screenshot?.public_url || null}
+          imageUrl={screenshot?.id === question.screenshot_id ? screenshot?.public_url || null : null}
           key={question.id}
           locale={locale}
           mode={question.type === 'drawing' ? 'drawing' : 'upload'}
@@ -1124,11 +1224,12 @@ export function ParticipantPage() {
       )}
       <SharedContentPanel contents={sharedContents} locale={locale} />
       {supportingScreen && <img alt={participantText(locale, 'imageAlt')} className="participant-image" src={supportingScreen.public_url} />}
-      {screenshot && question?.share_screenshot && question?.type !== 'file_upload' && question?.type !== 'drawing' && question?.type !== 'hotspot' && question?.type !== 'board' && (
+      {screenshot && screenshot.id === question?.screenshot_id && question.share_screenshot && question.type !== 'file_upload' && question.type !== 'drawing' && question.type !== 'hotspot' && question.type !== 'board' && (
         <img alt={participantText(locale, 'imageAlt')} className="participant-image" src={screenshot.public_url} />
       )}
-      {question?.type === 'camera_poll' ? <CameraPollResult question={question} locale={locale} /> : question?.type === 'custom_quiz' ? (quizData ? (
-        <ParticipantCustomQuiz data={quizData} busy={quizBusy} locale={locale} onRetry={retryCustomQuiz} onSubmit={submitCustomQuiz} />
+      {question?.type === 'camera_poll' ? <CameraPollResult question={question} locale={locale} /> : question?.type === 'custom_quiz' ? (quizData?.quiz.question_id === question.id ? (
+        <ParticipantCustomQuiz key={question.id} question={question} data={quizData} busy={quizBusy} locale={locale}
+          onRetry={retryCustomQuiz} onSubmit={submitCustomQuiz} onUploadHandwriting={uploadQuizHandwriting} />
       ) : (
         <section className="panel participant-question quiz-loading-panel" aria-live="polite">
           <h2>{locale === 'en' ? 'Custom quiz' : '自訂測驗'}</h2>
@@ -1136,10 +1237,12 @@ export function ParticipantPage() {
           {quizLoadError && <button type="button" onClick={() => void loadAll()}>{locale === 'en' ? 'Try again' : '重新載入'}</button>}
         </section>
       )) : <ParticipantQuestionView
-        answer={answer}
+        answer={answer?.question_id === question?.id && answer?.round === question?.answer_round ? answer : null}
+        hotspotCredentials={participantId && participantToken ? { sessionId, participantId, participantToken } : undefined}
+        sessionActive={session?.status === 'active'}
         audioBusy={audioBusy}
-        audioResponse={audioResponse}
-        imageUrl={screenshot?.public_url || null}
+        audioResponse={audioResponse?.question_id === question?.id ? audioResponse : null}
+        imageUrl={screenshot?.id === question?.screenshot_id ? screenshot?.public_url || null : null}
         question={question}
         locale={locale}
         onSubmit={submitAnswer}

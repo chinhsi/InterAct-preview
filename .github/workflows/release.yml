@@ -43,6 +43,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          # Keep the same source bytes on both runners. Older release tests
+          # look for LF-delimited function bodies in the tagged source.
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
         with:
           ref: ${{ inputs.ref || github.ref }}
 
@@ -71,12 +77,26 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Lint and typecheck
+        shell: bash
+        env:
+          BUILD_REF: ${{ inputs.ref }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
           pnpm lint
           pnpm exec tsc -b
           node scripts/test-deployment-grants.cjs
           node scripts/test-classroom-broadcast.cjs
-          node scripts/test-assignment-repeats.cjs
+          # v1.12.0 predates the test update for the hotspot pause migration.
+          # Run the repaired test on that immutable tag's application source.
+          repeat_test=scripts/test-assignment-repeats.cjs
+          if [ "$BUILD_REF" = v1.12.0 ]; then
+            git fetch --no-tags origin "$WORKFLOW_SHA"
+            repeat_test=scripts/.release-test-assignment-repeats.cjs
+            git show "FETCH_HEAD:scripts/test-assignment-repeats.cjs" > "$repeat_test"
+            trap 'rm -f "$repeat_test"' EXIT
+          fi
+          node "$repeat_test"
+          node --test scripts/test-hotspot-scoring.mjs
           node scripts/test-audio-immediate.cjs
           node scripts/test-detail-window-visibility.cjs
           node scripts/test-portable-config.cjs
@@ -86,6 +106,7 @@ jobs:
           node scripts/test-about-page.mjs
           node scripts/test-report-credentials.cjs
           node scripts/test-live-standing-sync.cjs
+          node scripts/test-survey-report.cjs
           node scripts/test-taskbar-icon.cjs
           node scripts/test-gemini-models.cjs
           node scripts/test-session-removed.cjs
@@ -95,6 +116,7 @@ jobs:
           node scripts/test-student-capacity.cjs
           node scripts/test-fork-isolation.cjs
           node scripts/test-classroom-followups.cjs
+          if [ -f scripts/test-original-exam.mjs ]; then node scripts/test-original-exam.mjs; fi
 
       # Deliberately built with no Supabase project configured: whoever downloads
       # this enters their own on first launch. Baking one in would send every
@@ -131,15 +153,18 @@ jobs:
       - name: Verify the schema's dollar-quoted blocks
         shell: bash
         run: |
-          stray=$(grep -nE '[$]' supabase/schema.sql | grep -vE '[$][$]|[$][a-zA-Z_][a-zA-Z0-9_]*[$]' || true)
+          # Dollar signs inside SQL string literals, including regex anchors,
+          # are unrelated to the delimiters of the surrounding SQL blocks.
+          unquoted=$(sed -E "s/'([^']|'')*'//g" supabase/schema.sql)
+          stray=$(printf '%s\n' "$unquoted" | grep -nE '[$]' | grep -vE '[$][$]|[$][a-zA-Z_][a-zA-Z0-9_]*[$]' || true)
           if [ -n "$stray" ]; then
             echo "::error::schema.sql has a malformed dollar-quote delimiter."
             echo "$stray"
             exit 1
           fi
           fail=0
-          for tag in $(grep -oE '[$][$]|[$][a-zA-Z_][a-zA-Z0-9_]*[$]' supabase/schema.sql | sort -u); do
-            n=$(grep -oF "$tag" supabase/schema.sql | wc -l)
+          for tag in $(printf '%s\n' "$unquoted" | grep -oE '[$][$]|[$][a-zA-Z_][a-zA-Z0-9_]*[$]' | sort -u); do
+            n=$(printf '%s\n' "$unquoted" | grep -oF "$tag" | wc -l)
             if [ $((n % 2)) -ne 0 ]; then
               echo "::error::schema.sql: $tag appears $n times, so a block is left open."
               fail=1
@@ -275,6 +300,15 @@ jobs:
           TAG: ${{ inputs.ref || github.ref_name }}
         run: |
           notes=$(cat <<'MD'
+          ## 本版更新
+
+          - **照 PDF 原卷出題**。教師可先預覽原題、題組、圖形和配分，排除答案頁後再派卷。可另附答案 PDF。
+          - **雙欄數學卷**。保留原卷的分題編號、圖形和跨欄續題。共用圖下的作答格可逐格計分，教師可補框、調整配分或把整題設為電寫收件。
+          - **沒有附答案也能派卷**。AI 依原卷圖文解題並補上缺漏的參考答案，保留教師提供的答案。暫時缺少參考答案時可重新評分。
+          - **學生作答**。一般題目可直接填數字或簡答，也可選填算式。明確要求列式或作圖的題目支援平板電寫和拍照上傳。
+          - **學生分組**。選組後，組別顯示在頁面上方。
+
+
           ## 下載
 
           | 系統 | 檔案 |
@@ -320,11 +354,8 @@ jobs:
 
           ## 從舊版升級
 
-          解壓縮或安裝新版之後，請**再跑一次自動部署**：場次管理 → 系統設定 →
-          展開「還沒建立後端？讓 InterAct 幫你部署」→ 貼上 Supabase 存取權杖 → 開始自動部署。
-
-          新版本可能用到舊資料庫還沒有的資料表或欄位，沒跑這一步的話，用到它們的功能會安靜地失效。
-          部署是可重複執行的，現有的課堂資料不會被動到。
+          自架 Supabase 的教師安裝新版後，請點「建立新場次」頁面底部的版本號，選擇「更新課堂功能」。
+          也可以從「系統設定」重跑自動部署。更新會補齊新版需要的資料庫欄位及 Edge Functions，並保留現有場次與作答。
 
           ## macOS 首次開啟
 
@@ -339,8 +370,7 @@ jobs:
 
           ## 注意
 
-          官方學員網站由 Cloudflare 託管；GitHub repository 設為私人不影響學員使用。
-          自行部署時，請確認你設定的學員網址可以公開存取。
+          學員可使用 [InterAct 學生端](https://lienyujen.github.io/InterAct/) 加入。自行部署時，請確認學員網址可以公開存取。
 
           Windows 的執行檔同樣未經程式碼簽章，SmartScreen 可能顯示「不明發行者」，
           請點「其他資訊 → 仍要執行」。部分公司電腦的資安政策可能直接封鎖。

@@ -111,15 +111,14 @@ export function PresenterPage() {
   const preparedShotRef = useRef<{ screenshotId: string; storagePath: string; file: File } | null>(null)
   // Read by the polling timer, which must not overwrite a row mid-marking.
   const markingRef = useRef(false)
+  const batchGradingRef = useRef(false)
   const [gradeProgress, setGradeProgress] = useState<{ done: number; total: number } | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsBusy, setSettingsBusy] = useState(false)
   const [settingsError, setSettingsError] = useState('')
   const [captionError, setCaptionError] = useState('')
   const [microphones, setMicrophones] = useState<MediaDeviceInfo[]>([])
-  const [cameras, setCameras] = useState<MediaDeviceInfo[]>([])
   const [selectedMicrophoneId, setSelectedMicrophoneId] = useState(() => localStorage.getItem('interact:caption-microphone') || '')
-  const [selectedCameraId, setSelectedCameraId] = useState(() => localStorage.getItem('interact:camera-device') || '')
   const [cameraPollRequest, setCameraPollRequest] = useState<DispatchRequest | null>(null)
   const [cameraPollResult, setCameraPollResult] = useState<CameraPollResultData | null>(null)
   const [cameraPollError, setCameraPollError] = useState('')
@@ -208,7 +207,9 @@ export function PresenterPage() {
   const pending = submissionProgress?.questionId === currentAssignmentId ? pendingAssignment(submissionProgress)
     : currentAssignment && !['send_screen','board','camera_poll'].includes(currentAssignment.type)
       ? { pending: [], total: 0, closed: currentAssignment.status !== 'active', questionId: currentAssignment.id } : null
-  const submission = pending && currentAssignmentStatus === 'active' ? { ...pending, error: submissionError || !submissionProgress, pending: pending.pending.map(id => {
+  const quizProgress = currentAssignmentType === 'custom_quiz'
+  const submission = pending && (currentAssignmentStatus === 'active' || quizProgress) ? {
+    ...pending, showSubmitted: quizProgress, error: submissionError || !submissionProgress, pending: pending.pending.map(id => {
     const index = participants.findIndex(p => p.id === id)
     return { id, label: session?.anonymous_enabled ? (index < 0 ? '匿名學員' : `匿名學員 ${index + 1}`) : participants[index]?.name || '學員', online: onlineParticipantIds.includes(id) }
   }) } : null
@@ -377,7 +378,7 @@ export function PresenterPage() {
           setQuizResults((quizData as PresenterQuizResults | null) || null)
         }
         setAudioResponses([])
-      } else if (loadedQuestion && ['pronunciation', 'oral_response'].includes(loadedQuestion.type) && loadedQuestion.status !== 'active') {
+      } else if (loadedQuestion && ['pronunciation', 'oral_response'].includes(loadedQuestion.type)) {
         setQuizResults(null)
         const presenterToken = getPresenterToken(sessionId)
         if (presenterToken) {
@@ -543,43 +544,37 @@ export function PresenterPage() {
     }
   }, [sessionId])
 
-  const refreshMediaDevices = useCallback(async () => {
+  const refreshMicrophones = useCallback(async () => {
     setSettingsError('')
-    const attempts = await Promise.allSettled([
-      navigator.mediaDevices.getUserMedia({ audio: true }),
-      navigator.mediaDevices.getUserMedia({ video: true }),
-    ])
-    attempts.forEach((attempt) => { if (attempt.status === 'fulfilled') attempt.value.getTracks().forEach((track) => track.stop()) })
     try {
-      const devices = (await navigator.mediaDevices.enumerateDevices()).filter((device) => device.kind === 'audioinput')
-      setMicrophones(devices)
-      const videoDevices = (await navigator.mediaDevices.enumerateDevices()).filter((device) => device.kind === 'videoinput')
-      setCameras(videoDevices)
-      if (selectedMicrophoneId && !devices.some((device) => device.deviceId === selectedMicrophoneId)) {
-        setSelectedMicrophoneId('')
-        localStorage.removeItem('interact:caption-microphone')
-      }
-      if (selectedCameraId && !videoDevices.some((device) => device.deviceId === selectedCameraId)) {
-        setSelectedCameraId('')
-        localStorage.removeItem('interact:camera-device')
-      }
-      if (attempts.every((attempt) => attempt.status === 'rejected')) setSettingsError('無法讀取麥克風與相機，請檢查系統權限。')
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      stream.getTracks().forEach(track => track.stop())
     } catch (error) {
       setSettingsError(microphoneErrorMessage(error))
     }
-  }, [selectedCameraId, selectedMicrophoneId])
+    try {
+      const devices = (await navigator.mediaDevices.enumerateDevices()).filter(device => device.kind === 'audioinput')
+      setMicrophones(devices)
+      if (selectedMicrophoneId && !devices.some(device => device.deviceId === selectedMicrophoneId)) {
+        setSelectedMicrophoneId('')
+        localStorage.removeItem('interact:caption-microphone')
+      }
+    } catch (error) {
+      setSettingsError(microphoneErrorMessage(error))
+    }
+  }, [selectedMicrophoneId])
 
   useEffect(() => {
     if (!settingsOpen) return
-    const handleDeviceChange = () => void refreshMediaDevices()
+    const handleDeviceChange = () => void refreshMicrophones()
     navigator.mediaDevices.addEventListener('devicechange', handleDeviceChange)
     return () => navigator.mediaDevices.removeEventListener('devicechange', handleDeviceChange)
-  }, [refreshMediaDevices, settingsOpen])
+  }, [refreshMicrophones, settingsOpen])
 
   function openPresenterSettings() {
     setSettingsError('')
     setSettingsOpen(true)
-    void refreshMediaDevices()
+    void refreshMicrophones()
   }
 
   useEffect(() => {
@@ -889,7 +884,7 @@ export function PresenterPage() {
     await updateSession({ captions_enabled: !session.captions_enabled })
   }
 
-  async function savePresenterSettings(settings: PresenterCaptionSettings, microphoneId: string, cameraId: string) {
+  async function savePresenterSettings(settings: PresenterCaptionSettings, microphoneId: string) {
     if (!session) return
     const presenterToken = getPresenterToken(session.id)
     if (!presenterToken) {
@@ -923,11 +918,8 @@ export function PresenterPage() {
       const nextSession = data.session as Session
       setSession(nextSession)
       setSelectedMicrophoneId(microphoneId)
-      setSelectedCameraId(cameraId)
       if (microphoneId) localStorage.setItem('interact:caption-microphone', microphoneId)
       else localStorage.removeItem('interact:caption-microphone')
-      if (cameraId) localStorage.setItem('interact:camera-device', cameraId)
-      else localStorage.removeItem('interact:camera-device')
       setSettingsOpen(false)
       if (captionsWereActive) {
         await startCourseRecording(nextSession, microphoneId)
@@ -1102,6 +1094,7 @@ export function PresenterPage() {
           storagePath: prepared.storagePath,
           direction: quizSettings?.direction || promptText,
           requestedCount: quizSettings?.requestedCount ?? null,
+          answerSeconds: timing.answerSeconds,
           requestedType: quizSettings?.requestedType || 'random',
         } : {
           action: 'create_question',
@@ -1112,10 +1105,13 @@ export function PresenterPage() {
           storagePath: prepared.storagePath,
           questionType: type,
           options: dispatchOptions,
+          inferOptions: request.inferOptions,
+          audioAiGrading: request.audioAiGrading,
           allowMultiple,
           prepareSeconds: timing.prepareSeconds,
           answerSeconds: timing.answerSeconds,
           maxPins,
+          liveHotspot: type === 'hotspot',
           sentenceMode,
           shareScreenshot,
           boardFormats: request.boardFormats,
@@ -1588,6 +1584,29 @@ export function PresenterPage() {
     })
   }
 
+  async function gradePendingFiles(questionId: string) {
+    if (batchGradingRef.current || markingRef.current) return
+    batchGradingRef.current = true
+    setAnalysisError('')
+    try {
+      const presenterToken = requirePresenterToken()
+      const data = await callPresenter({ action: 'get_file_responses', sessionId, presenterToken, questionId }, '無法讀取作答。')
+      const rows = (data.responses || []) as FileResponse[]
+      const pending = [...new Map(rows.filter(item => item.analysis_status === 'pending' || item.analysis_status === 'failed')
+        .map(item => [item.participant_id, item])).values()]
+      let failed = 0
+      for (const [index, item] of pending.entries()) {
+        setGradeProgress({ done: index, total: pending.length })
+        try { await analyzeFileResponse(item.id, true) } catch { failed += 1 }
+      }
+      if (failed) setAnalysisError(failed + ' 份未完成批改，可再次一鍵批改。')
+      await refreshFileResponses()
+    } finally {
+      batchGradingRef.current = false
+      setGradeProgress(null)
+    }
+  }
+
   async function analyzeQuestion() {
     if (!question) return
     const presenterToken = getPresenterToken(sessionId)
@@ -1599,29 +1618,7 @@ export function PresenterPage() {
     setAnalysisBusy(true)
     setAnalysisError('')
     try {
-      // The class picture is built from the individual marks, so whatever is
-      // still unmarked gets marked first. One request per student, not per file:
-      // a whole class in a single call would outlive the function that sent it.
-      // Work already paid for is skipped, and one unreadable photo stops nothing.
-      if (question.type === 'file_upload' || question.type === 'drawing') {
-        const unmarked = fileResponses.filter((item) => item.question_id === question.id
-          && ['pending', 'failed'].includes(item.analysis_status))
-        // Marking is per student, so a submission of three pages is one unit of
-        // work; counting pages would promise more presses than it makes.
-        const pending = [...new Set(unmarked.map((item) => item.participant_id))]
-          .map((participantId) => unmarked.find((item) => item.participant_id === participantId))
-          .filter((item): item is FileResponse => Boolean(item))
-        for (const [index, item] of pending.entries()) {
-          setGradeProgress({ done: index, total: pending.length })
-          try {
-            await analyzeFileResponse(item.id)
-          } catch {
-            // The failure is recorded on the row itself; the rest still gets marked.
-          }
-        }
-        setGradeProgress(null)
-        await refreshFileResponses()
-      }
+      if (question.type === 'file_upload' || question.type === 'drawing') await gradePendingFiles(question.id)
       const { data, error } = await requireSupabase().functions.invoke('analyze-question', {
         body: { sessionId, questionId: question.id, presenterToken },
       })
@@ -1926,8 +1923,10 @@ export function PresenterPage() {
         sessionId,
         presenterToken,
         sharedFileId: fileId,
+        sourceMode: settings.sourceMode,
         direction: settings.direction,
         requestedCount: settings.requestedCount,
+        answerSeconds: settings.answerSeconds,
         requestedType: settings.requestedType,
       }, 'AI 出題失敗。')
       if (!data?.question) throw new Error('AI 未回傳已建立的題目。')
@@ -1945,13 +1944,14 @@ export function PresenterPage() {
       for (const file of files) {
         const prepared = await callPresenter({
           action: 'prepare_shared_file_upload',
+          privateSource: true,
           sessionId,
           presenterToken,
           fileName: file.name,
           fileSize: file.size,
         }, '無法準備檔案上傳。')
         const { error: uploadError } = await supabase.storage
-          .from('interact-files')
+          .from(prepared.bucket as string)
           .uploadToSignedUrl(prepared.storagePath as string, prepared.uploadToken as string, file, {
             contentType: file.type || 'application/octet-stream',
             upsert: false,
@@ -1959,6 +1959,7 @@ export function PresenterPage() {
         if (uploadError) throw uploadError
         await callPresenter({
           action: 'submit_shared_file',
+          privateSource: true,
           sessionId,
           presenterToken,
           storagePath: prepared.storagePath,
@@ -1971,6 +1972,13 @@ export function PresenterPage() {
     } finally {
       setBusy(false)
     }
+  }
+
+  async function setSharedFileDownload(fileId: string, downloadable: boolean) {
+    await callPresenter({
+      action: 'set_shared_file_download', sessionId, presenterToken: requirePresenterToken(), fileId, downloadable,
+    }, '檔案下載設定失敗。')
+    setSharedFiles(current => current.map(file => file.id === fileId ? { ...file, downloadable } : file))
   }
 
   async function deleteSharedFile(fileId: string) {
@@ -2073,13 +2081,14 @@ export function PresenterPage() {
 
   // One press marks the student, not the file: the backend reads all the pages
   // they sent together and returns every row it touched.
-  async function analyzeFileResponse(responseId: string) {
+  async function analyzeFileResponse(responseId: string, onlyPending = false) {
+    if (markingRef.current || (batchGradingRef.current && !onlyPending)) return []
     const presenterToken = requirePresenterToken()
     setFileBusyId(responseId)
     markingRef.current = true
     try {
       const data = await callPresenter({
-        action: 'analyze_file_response', sessionId, presenterToken, responseId,
+        action: 'analyze_file_response', sessionId, presenterToken, responseId, onlyPending,
       }, 'AI 批改失敗。')
       const updated = (data.responses as FileResponse[] | undefined)
         || (data.response ? [data.response as FileResponse] : [])
@@ -2212,6 +2221,9 @@ export function PresenterPage() {
         <aside className="qr-floating">
           <QRCodePanel
             joinUrl={joinUrl}
+            onExpand={() => void window.interactDesktop?.openJoinDisplay(joinUrl).catch(error => {
+              setAnalysisError(error instanceof Error ? error.message : '無法放大加入場次 QR Code。')
+            })}
             onClose={window.interactDesktop ? () => setCloseConfirmOpen(true) : undefined}
             onMinimize={window.interactDesktop ? () => window.interactDesktop?.minimize() : undefined}
             qrInteractionProps={{
@@ -2288,6 +2300,13 @@ export function PresenterPage() {
           fileBusyId={fileBusyId}
           fileResponses={questionFileResponses}
           gradeProgress={gradeProgress}
+          onGradeUploads={(questionId) => void gradePendingFiles(questionId).catch(error => setAnalysisError(String(error)))}
+          onGradeRecording={async (questionId, responseId, score) => {
+            try {
+              await callPresenter({ action: 'grade_recording_manually', sessionId, presenterToken: requirePresenterToken(), questionId, responseId, score }, '無法儲存錄音分數。')
+              setAudioResponses(current => current.map(item => item.id === responseId ? { ...item, score, analysis_status: 'success' } : item))
+            } catch (error) { setAnalysisError(String(error)) }
+          }}
           isCurrentQuestion={question?.id === session.current_question_id}
           onlineCount={resultOnlineCount}
           question={question}
@@ -2364,7 +2383,7 @@ export function PresenterPage() {
       />
       <CameraPollCaptureModal
         busy={busy}
-        cameraId={selectedCameraId}
+        cameraId={localStorage.getItem('interact:camera-device') || ''}
         error={cameraPollError}
         gestureMap={cameraPollRequest?.cameraGestureMap || []}
         open={Boolean(cameraPollRequest) && !window.interactDesktop}
@@ -2381,6 +2400,7 @@ export function PresenterPage() {
       />
       {fileTransferOpen && (
         <FileTransferModal
+          anonymousEnabled={session.anonymous_enabled}
           groupRoster={{ sessionId, participants, manual: session.classroom_groups }}
           busy={busy}
           collectQuestion={collectQuestion}
@@ -2388,11 +2408,15 @@ export function PresenterPage() {
           fileResponses={collectFileResponses}
           sharedFiles={sharedFiles}
           onAnalyzeResponse={async (responseId) => { await analyzeFileResponse(responseId) }}
+          onGradeUploads={gradePendingFiles}
+          gradingUploads={Boolean(gradeProgress)}
           onClose={() => setFileTransferOpen(false)}
           onDeleteSharedFile={deleteSharedFile}
           onRefreshResponses={refreshFileResponses}
           onCreateFileQuiz={createFileQuiz}
+          onOriginalExamPublished={showDispatchedQuestion}
           onShareFiles={shareFiles}
+          onSetSharedFileDownload={setSharedFileDownload}
           onStartCollect={startFileCollect}
           onStopCollect={stopFileCollect}
         />
@@ -2408,16 +2432,14 @@ export function PresenterPage() {
         busy={settingsBusy}
         error={settingsError}
         microphones={microphones}
-        cameras={cameras}
         open={settingsOpen}
         selectedMicrophoneId={selectedMicrophoneId}
-        selectedCameraId={selectedCameraId}
         session={session}
         onClose={() => {
           if (!settingsBusy) setSettingsOpen(false)
         }}
-        onRefreshDevices={() => void refreshMediaDevices()}
-        onSave={(settings, microphoneId, cameraId) => void savePresenterSettings(settings, microphoneId, cameraId)}
+        onRefreshDevices={() => void refreshMicrophones()}
+        onSave={(settings, microphoneId) => void savePresenterSettings(settings, microphoneId)}
       />
       <ConfirmDialog
         busy={busy}

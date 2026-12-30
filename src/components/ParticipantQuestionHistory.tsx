@@ -1,3 +1,5 @@
+import { surveyAnswerLines } from '../lib/surveyAnswer'
+import { PronunciationFeedback } from './PronunciationFeedback'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { CheckCircle2, ChevronDown, ChevronUp, Clock3, History, Mic2 } from 'lucide-react'
 import type { ParticipantLocale } from '../lib/participantI18n'
@@ -132,11 +134,13 @@ export function ParticipantQuestionHistory({
                       : (question.type === 'pronunciation' || question.type === 'oral_response') && audio === undefined ? null
                       : question.type === 'custom_quiz' ? (quiz?.attempt ? (
                       <div className="participant-history-quiz">
-                        <p><CheckCircle2 size={17} />{english ? 'Submitted score' : '作答分數'}：{quiz.attempt.total_score ?? '-'}/{quiz.attempt.max_score}</p>
+                        <p><CheckCircle2 size={17} />{quiz.quiz.graded === false
+                          ? (english ? 'Response submitted' : '已送出回覆')
+                          : (english ? 'Submitted score ' : '作答分數 ') + (quiz.attempt.total_score ?? '-') + '/' + quiz.attempt.max_score}</p>
                         {quiz.items.map((item, itemIndex) => {
                           const response = quiz.answers.find((entry) => entry.item_id === item.id)
                           const prompt = locale === 'en' ? item.translations?.en?.prompt_text || item.prompt_text : item.prompt_text
-                          const submitted = response?.answer_values?.join(', ') || response?.answer_text || ''
+                          const submitted = response ? [surveyAnswerLines(item, response).join('\n') || response.answer_values?.join(', '), response.answer_text].filter(Boolean).join('\n') : ''
                           const feedback = locale === 'en' ? response?.feedback?.en || response?.feedback?.zh_tw : response?.feedback?.zh_tw
                           // Sent only once the quiz has closed; empty while it is open.
                           const accepted = quiz.keys?.find((key) => key.item_id === item.id)?.accepted_answers || []
@@ -150,7 +154,7 @@ export function ParticipantQuestionHistory({
                               {scored !== null && <Verdict correct={scored >= item.points} locale={locale} />}
                               <p className="participant-review-line">
                                 <span className="participant-review-label">{english ? 'Your answer' : '你的答案'}</span>
-                                <strong>{submitted || (english ? '(blank)' : '（未作答）')}</strong>
+                                <strong className="survey-description">{submitted || (english ? '(blank)' : '（未作答）')}</strong>
                               </p>
                               {accepted.length > 0 && (
                                 <p className="participant-review-line">
@@ -174,6 +178,7 @@ export function ParticipantQuestionHistory({
                         <p><Mic2 size={17} />{english ? 'Recording submitted' : '已送出錄音'}{audio.score !== null ? ` · ${audio.score} ${english ? 'points' : '分'}` : ''}</p>
                         {audio.signed_url && <audio controls preload="metadata" src={audio.signed_url} />}
                         {audio.analysis_json?.summary && <p>{locale === 'en' ? audio.analysis_json.translations?.en?.summary || audio.analysis_json.summary : audio.analysis_json.summary}</p>}
+                        <PronunciationFeedback analysis={audio.analysis_json} locale={locale} />
                         {audio.analysis_json?.strengths?.length ? (
                           <>
                             <h4>{english ? 'Done well' : '做得好'}</h4>

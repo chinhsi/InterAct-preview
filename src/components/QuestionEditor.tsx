@@ -62,6 +62,8 @@ export type DispatchRequest = {
   cameraGestureMap: string[]
   cameraPreset?: string
   cameraResult?: CameraPollResult
+  inferOptions?: boolean
+  audioAiGrading?: boolean
   quizSettings?: CustomQuizSettings
 }
 
@@ -94,9 +96,11 @@ const questionTypes: Array<{ type: QuestionType; label: string }> = [
 export function QuestionEditor({ error, open, previewUrl, groupRoster, onCancel, onCreate, onGenerate }: Props) {
   const [type, setType] = useState<QuestionType>('multiple_choice')
   const [options, setOptions] = useState(['A', 'B', 'C', 'D'])
+  const [optionsEdited, setOptionsEdited] = useState(false)
   const [allowMultiple, setAllowMultiple] = useState(false)
   const [promptText, setPromptText] = useState('')
   const [gradeWritten, setGradeWritten] = useState(false)
+  const [gradeAudio, setGradeAudio] = useState(true)
   const [rubric, setRubric] = useState('')
   const [referenceAnswer, setReferenceAnswer] = useState('')
   const [quizCount, setQuizCount] = useState('auto')
@@ -135,10 +139,13 @@ export function QuestionEditor({ error, open, previewUrl, groupRoster, onCancel,
   useEffect(() => {
     if (!open) return
     setType('multiple_choice')
+    setShareScreenshot(false)
     setOptions(['A', 'B', 'C', 'D'])
     setAllowMultiple(false)
     setPromptText('')
     setGradeWritten(false)
+    setGradeAudio(true)
+    setOptionsEdited(false)
     setRubric('')
     setReferenceAnswer('')
     setQuizCount('auto')
@@ -236,7 +243,7 @@ export function QuestionEditor({ error, open, previewUrl, groupRoster, onCancel,
               options: [],
               allowMultiple: false,
               promptText: direction,
-              timing: { prepareSeconds: null, answerSeconds: null },
+              timing: { prepareSeconds: null, answerSeconds },
               key: { choices: [], correctValues: [] },
               maxPins: null,
               sliceCount: null,
@@ -261,6 +268,8 @@ export function QuestionEditor({ error, open, previewUrl, groupRoster, onCancel,
             // the topic is the only thing on the card for a board sent without
             // the capture.
             promptText: type === 'send_screen' && !isBoard ? '' : promptText.trim(),
+            inferOptions: (type === 'poll' || type === 'multiple_choice') && !optionsEdited,
+            audioAiGrading: canPrepare(type) ? gradeAudio : undefined,
             writtenAssessment: type === 'short_answer' && gradeWritten ? { rubric: rubric.trim(), referenceAnswer: referenceAnswer.trim() } : undefined,
             timing: {
               prepareSeconds: canPrepare(type) ? prepareSeconds : null,
@@ -295,7 +304,7 @@ export function QuestionEditor({ error, open, previewUrl, groupRoster, onCancel,
               key={item.type}
               type="button"
               onClick={() => {
-                if (item.type !== 'camera_poll') { setType(item.type); return }
+                if (item.type !== 'camera_poll') { setType(item.type); setShareScreenshot(false); return }
                 onCreate({ type: 'camera_poll', targetParticipantIds, options: ['A', 'B', 'C', 'D'],
                   cameraGestureMap: ['一根手指', '兩根手指', '三根手指', '四根手指'],
                   promptText: promptText.trim(), allowMultiple: false,
@@ -320,8 +329,9 @@ export function QuestionEditor({ error, open, previewUrl, groupRoster, onCancel,
               <span>允許多選</span>
             </label>
             <div className="panel-heading">
-              <h2>選項</h2>
+              <h2>選項{(type === 'poll' || type === 'multiple_choice') && <small className="muted">（未填自動判讀）</small>}</h2>
               <button className="ghost-button icon-button" type="button" onClick={() => {
+                setOptionsEdited(true)
                 setOptions((current) => [...current, String.fromCharCode(65 + current.length)])
               }}>
                 <Plus size={16} />
@@ -333,6 +343,7 @@ export function QuestionEditor({ error, open, previewUrl, groupRoster, onCancel,
                   aria-label={`選項 ${index + 1}`}
                   value={option}
                   onChange={(event) => {
+                    setOptionsEdited(true)
                     const next = [...options]
                     next[index] = event.target.value
                     setOptions(next)
@@ -343,6 +354,7 @@ export function QuestionEditor({ error, open, previewUrl, groupRoster, onCancel,
                   disabled={options.length <= 2}
                   type="button"
                   onClick={() => {
+                    setOptionsEdited(true)
                     setOptions((current) => current.filter((_, optionIndex) => optionIndex !== index))
                   }}
                 >
@@ -357,8 +369,8 @@ export function QuestionEditor({ error, open, previewUrl, groupRoster, onCancel,
             <p className="muted question-type-hint">下一步將開啟螢幕中央的大視窗，可選是非題、選擇題、理解度／信心投票、舉手、站立／坐下、左右動作、體育模仿或自訂活動，再預覽、拍照與確認統計。</p>
           </div>
         )}
-        {(type === 'ordering' || type === 'matching') && (
-          <label className="multi-select-setting" title="預設不送。排序題若是切圖出的題，原圖就是答案">
+        {['ordering', 'matching', 'multiple_choice', 'poll'].includes(type) && (
+          <label className="multi-select-setting" title="預設不送截圖">
             <input
               checked={shareScreenshot}
               type="checkbox"
@@ -381,7 +393,7 @@ export function QuestionEditor({ error, open, previewUrl, groupRoster, onCancel,
         )}
         {type === 'file_upload' && (
           <p className="muted question-type-hint">
-            學生端會看到這張截圖和上傳按鈕，手機、平板可以直接拍照上傳。停止作答後可逐份批改。
+            學生端會看到這張截圖和上傳按鈕，手機、平板可以直接拍照上傳。收到作答後可逐份或一鍵批改。
           </p>
         )}
         {type === 'drawing' && (
@@ -510,6 +522,12 @@ export function QuestionEditor({ error, open, previewUrl, groupRoster, onCancel,
                       : '未輸入則以AI判讀題目'}
               onChange={(event) => setPromptText(event.target.value)}
             />
+          </label>
+        )}
+        {canPrepare(type) && (
+          <label className="multi-select-setting">
+            <input checked={gradeAudio} onChange={(event) => setGradeAudio(event.target.checked)} type="checkbox" />
+            啟用 AI 個別評分
           </label>
         )}
         {type === 'short_answer' && (

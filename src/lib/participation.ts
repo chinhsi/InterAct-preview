@@ -1,4 +1,4 @@
-import type { Answer, BoardPost, FileResponse, Message, Participant, Question, QuizAttempt } from '../types'
+import type { Answer, AudioResponse, BoardPost, FileResponse, Message, Participant, Question, QuizAttempt } from '../types'
 import { repeatScoring } from './repeatScoring'
 
 // One definition of "how involved was this student", shared by the live roster
@@ -37,6 +37,7 @@ export type ParticipationRow = {
   // and how many of those there were. Null before anything has been marked.
   uploadScore: number | null
   uploadCount: number
+  audioScore: number | null
   // What the page itself measured: open, but behind something else.
   unfocusedMs: number
   focusStreakMs: number
@@ -52,6 +53,7 @@ export type ParticipationRow = {
 
 export type ParticipationQuiz = Pick<QuizAttempt, 'question_id' | 'participant_id' | 'submitted_at' | 'status' | 'total_score' | 'max_score'>
 export type ParticipationUpload = Pick<FileResponse, 'question_id' | 'participant_id' | 'submitted_at' | 'analysis_status' | 'analysis_json'>
+export type ParticipationAudio = Pick<AudioResponse, 'question_id' | 'participant_id' | 'submitted_at' | 'score' | 'analysis_status'>
 export type ParticipationPost = Pick<BoardPost, 'question_id' | 'participant_id' | 'deleted_at' | 'reply_to'>
 
 type Input = {
@@ -60,6 +62,7 @@ type Input = {
   answers: Answer[]
   messages: Message[]
   quizAttempts: ParticipationQuiz[]
+  ungradedQuizQuestionIds?: string[]
   // Wins from the buzzer round, which live in session_events rather than in
   // answers — being first on the buzzer is the same kind of quick as being
   // first to submit.
@@ -67,6 +70,7 @@ type Input = {
   // Marked uploads. Only rows the presenter actually paid to mark carry a
   // score, so an unmarked class simply scores as it did before.
   uploadMarks?: ParticipationUpload[]
+  audioMarks?: ParticipationAudio[]
   // Cards on a 討論板. They are answers — a student who put three things on the
   // wall has taken part in that question — but they live in their own table, so
   // without them the roster reported everyone as 未作答 no matter how much they
@@ -90,19 +94,33 @@ export function participationRows(input: Input): ParticipationRow[] {
   const repeats = repeatScoring(input.questions)
   input = { ...input, questions: repeats.questions, answers: repeats.latest(input.answers),
     quizAttempts: repeats.latest(input.quizAttempts), uploadMarks: repeats.latest(input.uploadMarks || []),
+    audioMarks: repeats.latest(input.audioMarks || []),
     boardPosts: input.boardPosts?.map(post => ({ ...post, question_id: repeats.root(post.question_id) })),
   }
-  const asked = answerableQuestions(input.questions)
+  const asked = answerableQuestions(input.questions).filter(question =>
+    question.status !== 'draft' && (input.endedAt || question.status === 'stopped' || question.status === 'closed'),
+  )
+  const liveHotspots = new Set(input.questions.filter(question => question.hotspot_live).map(question => question.id))
 
   // Being among the first to answer is the part of "keen" that a raw count
   // misses, so the earliest few on each question are noted.
+  const surveys = new Set([
+    ...(input.ungradedQuizQuestionIds || []).map(repeats.root),
+    ...input.quizAttempts.filter(attempt => attempt.max_score === 0).map(attempt => attempt.question_id),
+  ])
+  const quizQuestionIds = new Set(input.questions.filter(question => question.type === 'custom_quiz').map(question => question.id))
+  for (const answer of input.answers) {
+    if (answer.answer_text === '[問卷已送出]' && quizQuestionIds.has(answer.question_id)) surveys.add(answer.question_id)
+  }
   const quickByParticipant = new Map<string, number>()
   const byQuestion = new Map<string, Answer[]>()
   for (const answer of input.answers) {
+    if (liveHotspots.has(answer.question_id)) continue
     if (!byQuestion.has(answer.question_id)) byQuestion.set(answer.question_id, [])
     byQuestion.get(answer.question_id)?.push(answer)
   }
-  for (const list of byQuestion.values()) {
+  for (const [questionId, list] of byQuestion) {
+    if (surveys.has(questionId)) continue
     const ordered = [...list].sort((a, b) => a.submitted_at.localeCompare(b.submitted_at))
     for (const answer of ordered.slice(0, 3)) {
       quickByParticipant.set(answer.participant_id, (quickByParticipant.get(answer.participant_id) || 0) + 1)
@@ -138,6 +156,15 @@ export function participationRows(input: Input): ParticipationRow[] {
     current.total += marked
     current.count += 1
     uploadByParticipant.set(mark.participant_id, current)
+  }
+
+  const audioByParticipant = new Map<string, { total: number; count: number }>()
+  for (const mark of input.audioMarks || []) {
+    if (mark.analysis_status !== 'success' || typeof mark.score !== 'number' || !Number.isFinite(mark.score)) continue
+    const summary = audioByParticipant.get(mark.participant_id) || { total: 0, count: 0 }
+    summary.total += mark.score
+    summary.count++
+    audioByParticipant.set(mark.participant_id, summary)
   }
 
   return input.participants.map((participant) => {
@@ -202,9 +229,14 @@ export function participationRows(input: Input): ParticipationRow[] {
     const quiz = quizByParticipant.get(participant.id)
     const upload = uploadByParticipant.get(participant.id)
     const uploadScore = upload ? Math.round(upload.total / upload.count) : null
+    const audio = audioByParticipant.get(participant.id)
+    const audioScore = audio ? Math.round(audio.total / audio.count) : null
 
     let score = 0
-    score += answeredQuestionIds.size * 10
+    score += [...answeredQuestionIds].filter(id => !liveHotspots.has(id) && !surveys.has(id)).length * 10
+    score += own.reduce((total, answer) => (
+      total + (liveHotspots.has(answer.question_id) ? answer.hotspot_score ?? 0 : 0)
+    ), 0)
     score += correctCount * 5
     score += quickCount * 5
     score += buzzerWins * 5
@@ -219,6 +251,7 @@ export function participationRows(input: Input): ParticipationRow[] {
     // assessed on screen. Correct uploads also reach correctCount through the
     // answer row the marker writes back, the same as any other question.
     if (uploadScore !== null) score += Math.round((uploadScore / 100) * 20)
+    if (audio && audio.count > 0) score += Math.round((audio.total / (audio.count * 100)) * 20)
     // Attention is worth acknowledging in both directions, but only once the
     // class has run long enough for the figure to mean anything.
     //
@@ -226,12 +259,16 @@ export function participationRows(input: Input): ParticipationRow[] {
     // and then walked out has both a focus streak and a long absence, and
     // taking the bonus first credited them for the streak without ever looking
     // at the absence.
-    const inattentive = enrolledMs >= 10 * 60_000 && awayMs >= 10 * 60_000
+    // During class a missing heartbeat is provisional. Charge confirmed
+    // background time now and reconcile unreported absence at class end.
+    const scoredAwayMs = input.endedAt || participant.removed_at ? awayMs : unfocusedMs
+    const inattentive = enrolledMs >= 10 * 60_000 && scoredAwayMs >= 10 * 60_000
     if (inattentive) score -= 10
     else if (focusStreakMs >= 10 * 60_000) score += 10
 
     const badges: Badge[] = []
-    const assigned = asked.filter(question => !question.target_participant_ids || question.target_participant_ids.includes(participant.id))
+    const assigned = asked.filter(question => !surveys.has(question.id)
+      && (!question.target_participant_ids || question.target_participant_ids.includes(participant.id)))
     const askedCount = assigned.length
     if (askedCount >= 3 && assigned.every(question => answeredQuestionIds.has(question.id))) {
       badges.push({ key: 'perfect', icon: '🏅', label: '全勤', detail: `${askedCount} 題全數作答` })
@@ -270,6 +307,7 @@ export function participationRows(input: Input): ParticipationRow[] {
       quickCount,
       buzzerWins,
       uploadScore,
+      audioScore,
       uploadCount: upload?.count || 0,
       unfocusedMs,
       focusStreakMs,

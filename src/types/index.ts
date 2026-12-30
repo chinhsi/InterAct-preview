@@ -59,6 +59,8 @@ export type Participant = {
   session_id: string
   name: string
   device_id: string
+  device_count?: number
+  identity_separated?: boolean
   joined_at: string
   last_seen_at: string
   unfocused_ms?: number
@@ -151,8 +153,8 @@ export type BoardReaction = {
   participant_id: string
   emoji: string
 }
-export type QuizItemType = 'multiple_choice' | 'fill_blank' | 'short_answer'
-export type QuizRequestedType = 'random' | QuizItemType
+export type QuizRequestedType = 'random' | 'multiple_choice' | 'fill_blank' | 'short_answer'
+export type QuizItemType = Exclude<QuizRequestedType, 'random'> | 'ordering' | 'matching'
 export type ExitTicketCategory = 'lesson_summary' | 'learning_assessment' | 'course_satisfaction' | 'student_question'
 export type ExitTicketResponseType = 'text' | 'rating'
 
@@ -210,6 +212,7 @@ export type SessionEvent = LotterySessionEvent | BuzzerSessionEvent
 
 export type Question = {
   written_grading?: boolean
+  audio_ai_grading?: boolean
   repeat_root_id?: string | null
   repeat_number?: number
   assignment_audience?: string[] | null
@@ -237,6 +240,8 @@ export type Question = {
   answer_seconds: number | null
   // How many points one student may drop on a hotspot image; null elsewhere.
   max_pins: number | null
+  hotspot_live?: boolean
+  hotspot_pins_paused?: boolean
   // Matching only: the right-hand column the class picks from, shuffled.
   // Ordering keeps its items in options, so it needs nothing here.
   choices: string[]
@@ -275,6 +280,7 @@ export type Answer = {
   answer_values: string[] | null
   answer_text: string | null
   is_correct: boolean | null
+  hotspot_score?: number | null
   round: number
   submitted_at: string
 }
@@ -286,6 +292,14 @@ export type WrittenGrade = {
   feedback: string
   feedback_en: string
   updated_at: string
+}
+
+export type PronunciationAnalysis = {
+  reference_text: string | null
+  accuracy: number | null
+  fluency: number | null
+  prosody: number | null
+  observations: { excerpt: string; observation: string; practice: string }[]
 }
 
 export type AudioAnalysis = {
@@ -300,6 +314,7 @@ export type AudioAnalysis = {
   strengths: string[]
   improvements: string[]
   limitations: string[]
+  pronunciation?: PronunciationAnalysis
   translations?: { en?: Omit<AudioAnalysis, 'translations'> }
 }
 
@@ -401,6 +416,9 @@ export type SessionAnalysis = {
 }
 
 export type Quiz = {
+  original_exam?: import('../../supabase/functions/_shared/original-exam').OriginalExam | null
+  graded?: boolean
+  survey_description?: string | null
   id: string
   session_id: string
   question_id: string
@@ -413,6 +431,8 @@ export type Quiz = {
 }
 
 export type QuizItem = {
+  allow_multiple?: boolean
+  survey_details?: { required: boolean; section: string; matrix_rows: string[]; other_option?: string | null } | null
   id: string
   quiz_id: string
   position: number
@@ -448,6 +468,8 @@ export type QuizAttempt = {
 }
 
 export type QuizItemAnswer = {
+  image_path?: string | null
+  image_url?: string | null
   id: string
   attempt_id: string
   item_id: string
@@ -545,6 +567,7 @@ export type SessionReportData = {
 }
 
 export interface SharedFile {
+  downloadable?: boolean
   id: string
   session_id: string
   name: string

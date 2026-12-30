@@ -1,6 +1,11 @@
+import { hotspotAreas, hotspotHits, type HotspotArea } from '../_shared/hotspot-scoring.ts'
 import { callAiJson, corsHeaders, jsonResponse, errorDetail, geminiThinkingConfig, requestGemini } from '../_shared/ai.ts'
 import { generateCustomQuiz } from '../_shared/custom-quiz.ts'
-import { generateImageRegions, generateMatchingPairs, generateOrderingItems, generateRatingPrompt } from '../_shared/question-items.ts'
+import { validExamRegion, validateOriginalExam } from '../_shared/original-exam.ts'
+import { originalExamNeedsAnswer, validOriginalExamItems } from '../_shared/original-exam-draft.ts'
+import { suggestExamAnswers } from '../_shared/original-exam-answers.ts'
+import { warmPublishedExamKeys } from '../_shared/original-exam-key-inference.ts'
+import { inferChoiceQuestion, generateImageRegions, generateMatchingPairs, generateOrderingItems, generateRatingPrompt } from '../_shared/question-items.ts'
 import { claimWrittenGradeRetry, gradeWrittenAnswer, writtenGradeColumns, writtenGradeStatus } from '../_shared/written-assessment.ts'
 import { RATING_OPTIONS } from '../_shared/rating.ts'
 import { analyzeFileResponse, isAnalyzableFile } from '../_shared/file-analysis.ts'
@@ -8,11 +13,34 @@ import { attachBoardUrls, BOARD_KINDS } from '../_shared/board.ts'
 import { getAdminClient, hashPresenterToken } from '../_shared/supabase.ts'
 import { isOwner, ownerKeyConfigured, ownerRefusalMessage } from '../_shared/owner.ts'
 import { callerUid, registerPresenter } from '../_shared/auth.ts'
-import { notifyHandsLowered, notifyQuizScoreChanged } from '../_shared/classroom-sync.ts'
+import { notifyHandsLowered, notifyHotspotScored, notifyQuizScoreChanged, notifyScoreSourceChanged } from '../_shared/classroom-sync.ts'
 
 declare const EdgeRuntime: { waitUntil(promise: Promise<unknown>): void }
 
 type ParticipantRecord = { id: string; name: string }
+
+async function readQuizResultPages<T>(query: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: unknown }>) {
+  const pageSize = 500
+  const rows: T[] = []
+  for (let from = 0; ; from += pageSize) {
+    const { data, error } = await query(from, from + pageSize - 1)
+    if (error) throw error
+    if (!data?.length) return rows
+    rows.push(...data)
+    if (data.length < pageSize) return rows
+  }
+}
+
+async function readQuizResultByIds<T>(ids: string[], query: (ids: string[], from: number, to: number) => PromiseLike<{ data: T[] | null; error: unknown }>) {
+  const rows: T[] = []
+  // Short IN filters keep the PostgREST request URL bounded.
+  for (let start = 0; start < ids.length; start += 100) {
+    const batch = ids.slice(start, start + 100)
+    const records = await readQuizResultPages((from, to) => query(batch, from, to))
+    rows.push(...records)
+  }
+  return rows
+}
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const questionTypes = new Set(['send_screen', 'poll', 'rating', 'multiple_choice', 'true_false', 'short_answer', 'pronunciation', 'oral_response', 'file_upload', 'drawing', 'hotspot', 'ordering', 'matching', 'board', 'camera_poll'])
 const boardKinds = new Set<string>(BOARD_KINDS)
@@ -140,6 +168,13 @@ function storageSafeName(name: string) {
     .replace(/^[._-]+|[._-]+$/g, '')
     .slice(-60)
   return `${stem || 'file'}${ext ? `.${ext}` : ''}`
+}
+
+async function teacherFileUrl(supabase: ReturnType<typeof getAdminClient>, file: { storage_path: string; storage_bucket?: string }) {
+  if (file.storage_bucket !== 'interact-teacher-files') return supabase.storage.from('interact-files').getPublicUrl(file.storage_path).data.publicUrl
+  const { data, error } = await supabase.storage.from(file.storage_bucket).createSignedUrl(file.storage_path, 3600)
+  if (error) throw error
+  return data.signedUrl
 }
 
 function withFileUrl<T extends { storage_path?: string }>(row: T) {
@@ -275,18 +310,41 @@ Deno.serve(async (req) => {
     // The owner is here precisely because this machine never held a token for
     // the class it is trying to tidy up, so demanding one would defeat the point.
     const owner = isOwner(input)
+    if (action === 'resume_session' && !validUuid(sessionId)) {
+      return jsonResponse({ message: '場次資料不正確。' }, 400)
+    }
     if (!sessionId || !action || (!presenterToken && !owner)) {
+      if (action === 'resume_session') return jsonResponse({ message: ownerRefusalMessage(input) }, 403)
       return jsonResponse({ message: '缺少講者操作所需資料。' }, 400)
     }
 
-    const keyRecord = presenterToken
-      ? (await supabase
+    const { data: keyRecord, error: keyLookupError } = presenterToken
+      ? await supabase
         .from('presenter_session_keys')
         .select('session_id')
         .eq('session_id', sessionId)
         .eq('token_hash', await hashPresenterToken(presenterToken))
-        .maybeSingle()).data
-      : null
+        .maybeSingle()
+      : { data: null, error: null }
+    if (keyLookupError) throw keyLookupError
+    if (action === 'resume_session') {
+      if (!keyRecord && !owner) return jsonResponse({ message: ownerRefusalMessage(input) }, 403)
+      const { data: activeSession, error: sessionError } = await supabase.from('sessions')
+        .select('id').eq('id', sessionId).eq('status', 'active').maybeSingle()
+      if (sessionError) throw sessionError
+      if (!activeSession) return jsonResponse({ message: '這個場次已關閉或不存在。' }, 409)
+      if (keyRecord) return jsonResponse({ presenterToken })
+
+      const newToken = `${crypto.randomUUID()}${crypto.randomUUID()}`.replaceAll('-', '')
+      const { error: issueError } = await supabase.from('presenter_session_keys')
+        .insert({ session_id: sessionId, token_hash: await hashPresenterToken(newToken) })
+      if (issueError?.code === '23505') {
+        return jsonResponse({ message: 'Supabase 尚未支援跨電腦接手。請先在新版的系統設定執行自動部署。' }, 409)
+      }
+      if (issueError) throw issueError
+      return jsonResponse({ presenterToken: newToken })
+    }
+
     if (!keyRecord && !owner) return jsonResponse({ message: '講者權限驗證失敗。' }, 403)
 
     if (action === 'change_classroom_groups') {
@@ -329,7 +387,7 @@ Deno.serve(async (req) => {
     }
 
     let groupAudience: { target_participant_ids?: string[]; assignment_audience?: string[] } = {}
-    if (['create_question', 'create_custom_quiz', 'create_file_request'].includes(action) &&
+    if (['create_question', 'create_custom_quiz', 'create_file_request', 'publish_original_exam'].includes(action) &&
         input.targetParticipantIds !== undefined) {
       const targets = input.targetParticipantIds
       if (!Array.isArray(targets) || !targets.length || targets.length > 5000 || !targets.every(validUuid)) {
@@ -519,9 +577,10 @@ Deno.serve(async (req) => {
       }
       const fileId = crypto.randomUUID()
       const storagePath = `sessions/${sessionId}/files/shared/${fileId}/${storageSafeName(fileName)}`
-      const { data, error } = await supabase.storage.from('interact-files').createSignedUploadUrl(storagePath)
+      const bucket = input.privateSource === true ? 'interact-teacher-files' : 'interact-files'
+      const { data, error } = await supabase.storage.from(bucket).createSignedUploadUrl(storagePath)
       if (error) throw error
-      return jsonResponse({ fileId, storagePath, uploadToken: data.token })
+      return jsonResponse({ fileId, storagePath, bucket, uploadToken: data.token })
     }
 
     if (action === 'submit_shared_file') {
@@ -541,26 +600,42 @@ Deno.serve(async (req) => {
         mime_type: mimeType,
         file_size: fileSize,
         storage_path: storagePath,
+        storage_bucket: input.privateSource === true ? 'interact-teacher-files' : 'interact-files',
       }).select('*').single()
       if (error) throw error
-      return jsonResponse({ file: withFileUrl(data) })
+      return jsonResponse({ file: { ...data, file_url: await teacherFileUrl(supabase, data) } })
     }
 
     if (action === 'list_shared_files') {
       const { data, error } = await supabase.from('shared_files')
         .select('*').eq('session_id', sessionId).order('created_at')
       if (error) throw error
-      return jsonResponse({ files: (data || []).map(withFileUrl) })
+      const files = await Promise.all((data || []).map(async file => ({
+        ...file,
+        file_url: await teacherFileUrl(supabase, file).catch(() => ''),
+      })))
+      return jsonResponse({ files })
+    }
+
+    if (action === 'set_shared_file_download') {
+      if (!validUuid(input.fileId) || typeof input.downloadable !== 'boolean') {
+        return jsonResponse({ message: '檔案下載設定不正確。' }, 400)
+      }
+      const { data, error } = await supabase.from('shared_files').update({ downloadable: input.downloadable })
+        .eq('id', input.fileId).eq('session_id', sessionId).select('id').maybeSingle()
+      if (error) throw error
+      if (!data) return jsonResponse({ message: '找不到檔案。' }, 404)
+      return jsonResponse({ ok: true })
     }
 
     if (action === 'delete_shared_file') {
       const fileId = input.fileId
       if (!validUuid(fileId)) return jsonResponse({ message: '檔案資料不正確。' }, 400)
       const { data: file, error: findError } = await supabase.from('shared_files')
-        .select('storage_path').eq('id', fileId).eq('session_id', sessionId).maybeSingle()
+        .select('storage_path, storage_bucket').eq('id', fileId).eq('session_id', sessionId).maybeSingle()
       if (findError) throw findError
       if (!file) return jsonResponse({ message: '找不到檔案。' }, 404)
-      const { error: storageError } = await supabase.storage.from('interact-files').remove([file.storage_path])
+      const { error: storageError } = await supabase.storage.from(file.storage_bucket).remove([file.storage_path])
       if (storageError) throw storageError
       const { error: deleteError } = await supabase.from('shared_files').delete().eq('id', fileId)
       if (deleteError) throw deleteError
@@ -632,9 +707,13 @@ Deno.serve(async (req) => {
         return jsonResponse({ response: withFileUrl(skipped) })
       }
 
+      if (input.onlyPending === true && !submission.some(row => ['pending', 'failed'].includes(row.analysis_status))) return jsonResponse({ responses: [] })
       const readableIds = readable.map((row) => row.id)
-      await supabase.from('file_responses')
-        .update({ analysis_status: 'analyzing', error_message: null }).in('id', readableIds)
+      const { data: claimed, error: claimError } = await supabase.from('file_responses')
+        .update({ analysis_status: 'analyzing', error_message: null, analyzed_at: new Date().toISOString() })
+        .eq('id', readableIds[0]).or('analysis_status.neq.analyzing,analyzed_at.lt.' + new Date(Date.now() - 5 * 60_000).toISOString()).select('id').maybeSingle()
+      if (claimError) throw claimError
+      if (!claimed) return jsonResponse({ responses: [] })
       try {
         const { data: question } = await supabase.from('questions')
           .select('type, prompt_text, screenshot_id').eq('id', fileRow.question_id).maybeSingle()
@@ -718,6 +797,82 @@ Deno.serve(async (req) => {
       })
     }
 
+    if (['get_original_exam_pdf', 'suggest_original_exam_answers', 'prepare_original_exam_page', 'publish_original_exam'].includes(action)) {
+      if (!validUuid(input.fileId)) return jsonResponse({ message: '檔案資料不正確。' }, 400)
+      const { data: file, error: fileError } = await supabase.from('shared_files').select('*')
+        .eq('id', input.fileId).eq('session_id', sessionId).maybeSingle()
+      if (fileError) throw fileError
+      if (!file || (file.mime_type !== 'application/pdf' && !/\.pdf$/i.test(file.name))) {
+        return jsonResponse({ message: '找不到原卷 PDF。' }, 404)
+      }
+      if (file.downloadable || file.storage_bucket !== 'interact-teacher-files') {
+        return jsonResponse({ message: '請重新上傳教師專用的 PDF，並保持「可下載」關閉，以免學生取得答案頁。' }, 400)
+      }
+      if (action === 'get_original_exam_pdf') return jsonResponse({ url: await teacherFileUrl(supabase, file), visualSupported: true, autoExamKeys: true })
+      if (action === 'suggest_original_exam_answers') {
+        const tasks = input.items
+        if (!validOriginalExamItems(tasks) || tasks.length > 20 || !Array.isArray(input.placements)
+          || input.placements.length !== tasks.length || input.placements.some((placement: Record<string, unknown>) =>
+            !placement || typeof placement.number !== 'string' || !/^\d{1,3}$/.test(placement.number)
+            || typeof placement.originalNumber !== 'string' || !/^\d{0,3}$/.test(placement.originalNumber)
+            || typeof placement.passage !== 'string' || placement.passage.length > 20000)) {
+          return jsonResponse({ message: '原卷題目無法核對。' }, 400)
+        }
+        const visualInput = (value: unknown) => {
+          if (!value || typeof value !== 'object') return undefined
+          const visual = value as NonNullable<import('../_shared/original-exam-answers.ts').ExamAnswerTask['visual']>
+          if (typeof visual.section !== 'string' || visual.section.length > 24 || !Number.isInteger(visual.slot)
+            || !Number.isInteger(visual.slots) || visual.slot < 1 || visual.slot > visual.slots || visual.slots > 25
+            || !Array.isArray(visual.regions) || !visual.regions.length || visual.regions.length > 12
+            || visual.regions.some(region => !validExamRegion(region) || !Number.isInteger(region.page) || region.page < 1 || region.page > 30)) return undefined
+          return visual
+        }
+        const url = await teacherFileUrl(supabase, file)
+        const answers = await suggestExamAnswers(url, tasks.map((item, index) => ({
+          ...item, number: input.placements[index].number, originalNumber: input.placements[index].originalNumber,
+          passage: input.placements[index].passage, visual: visualInput(input.placements[index].visual),
+        })), req.signal, typeof input.answerKeyText === 'string' ? input.answerKeyText.slice(0, 12000) : undefined)
+        return jsonResponse({ answers })
+      }
+      const draftId = input.draftId
+      if (!validUuid(draftId)) return jsonResponse({ message: '原卷草稿資料不正確。' }, 400)
+      const bucket = supabase.storage.from('interact-screenshots')
+      const pagePath = (number: number) => `sessions/${sessionId}/screenshots/${draftId}/exam-${number}.jpg`
+      if (action === 'prepare_original_exam_page') {
+        if (!Number.isInteger(input.page) || input.page < 1 || input.page > 100) return jsonResponse({ message: '頁碼不正確。' }, 400)
+        const storagePath = pagePath(input.page)
+        if ((await bucket.exists(storagePath)).data) return jsonResponse({ storagePath, uploadToken: null })
+        const { data, error } = await bucket.createSignedUploadUrl(storagePath)
+        if (error) throw error
+        return jsonResponse({ storagePath, uploadToken: data.token })
+      }
+      const items = input.items
+      const title = typeof input.title === 'string' ? input.title.trim().slice(0, 200) : ''
+      const answerTime = timingSeconds(input.answerSeconds, 10_800)
+      const exam = validOriginalExamItems(items) ? validateOriginalExam(input.originalExam, items.length) : null
+      if (!exam || !title || answerTime === undefined || !validOriginalExamItems(items)
+        || items.some((item, index) => (exam.items[index].handwriting || exam.items[index].workings) && !['short_answer', 'fill_blank'].includes(item.type))) {
+        return jsonResponse({ message: '請核對原卷題目、版面、配分及作答時間。' }, 400)
+      }
+      for (const page of exam.pages) {
+        const path = pagePath(page.number)
+        if (page.image !== path || !(await bucket.exists(path)).data) return jsonResponse({ message: '原卷頁面尚未上傳。' }, 409)
+        page.image = bucket.getPublicUrl(path).data.publicUrl
+      }
+      exam.items.forEach((item, index) => { item.pairPrompts = items[index].pair_prompts })
+      exam.collectOnly = input.collectOnly === true
+      const { data, error } = await supabase.rpc('publish_original_exam', {
+        target_session: sessionId, draft_id: draftId, draft_title: title,
+        audience: groupAudience.target_participant_ids || null, answer_time: answerTime, exam, items,
+      })
+      if (error) throw error
+      if (!exam.collectOnly && items.some((item, index) => !exam.items[index].reviewOnly && originalExamNeedsAnswer(item))) {
+        EdgeRuntime.waitUntil(warmPublishedExamKeys(supabase, { session_id: sessionId, question_id: draftId }, exam)
+          .catch(error => console.warn('Original exam key preparation incomplete', errorDetail(error, 'key preparation failed'))))
+      }
+      return jsonResponse({ question: data })
+    }
+
     if (action === 'create_custom_quiz') {
       const screenshotId = input.screenshotId
       const storagePath = typeof input.storagePath === 'string' ? input.storagePath : ''
@@ -736,7 +891,8 @@ Deno.serve(async (req) => {
       const fromSharedFile = sharedFileId !== undefined && sharedFileId !== null && sharedFileId !== ''
       if (fromSharedFile && !validUuid(sharedFileId)) return jsonResponse({ message: '檔案資料不正確。' }, 400)
       if (!fromSharedFile && !validUuid(screenshotId)) return jsonResponse({ message: '請提供有效的截圖與出題方向。' }, 400)
-      if (!direction) return jsonResponse({ message: '請提供有效的截圖與出題方向。' }, 400)
+      const sourceMode = fromSharedFile && (input.sourceMode === 'exam' || input.sourceMode === 'survey') ? input.sourceMode : 'generate'
+      if (sourceMode === 'generate' && !direction) return jsonResponse({ message: '請提供有效的截圖與出題方向。' }, 400)
       if (!['random', 'multiple_choice', 'fill_blank', 'short_answer'].includes(requestedType)) {
         return jsonResponse({ message: '測驗題型設定不正確。' }, 400)
       }
@@ -752,8 +908,7 @@ Deno.serve(async (req) => {
         if (!isAnalyzableFile(sharedFile.mime_type, sharedFile.name)) {
           return jsonResponse({ message: 'AI 無法讀取這個檔案格式，無法用來出題。' }, 400)
         }
-        const { data: fileUrlData } = supabase.storage.from('interact-files').getPublicUrl(sharedFile.storage_path)
-        sourceUrl = fileUrlData.publicUrl
+        sourceUrl = await teacherFileUrl(supabase, sharedFile)
       } else {
         if (storagePath !== `sessions/${sessionId}/screenshots/${screenshotId}.${storagePath.split('.').at(-1)}` ||
             !/\.(png|jpg|webp)$/.test(storagePath)) {
@@ -818,8 +973,9 @@ Deno.serve(async (req) => {
           const generated = await generateCustomQuiz({
             sourceUrl,
             direction,
-            requestedCount,
-            requestedType: requestedType as 'random' | 'multiple_choice' | 'fill_blank' | 'short_answer',
+            sourceMode,
+            requestedCount: sourceMode === 'generate' ? requestedCount : null,
+            requestedType: (sourceMode === 'generate' ? requestedType : 'random') as 'random' | 'multiple_choice' | 'fill_blank' | 'short_answer',
           })
 
           if (!fromSharedFile) {
@@ -838,6 +994,9 @@ Deno.serve(async (req) => {
             direction,
             requested_count: requestedCount,
             requested_type: requestedType,
+            graded: sourceMode !== 'survey',
+            ...(sourceMode === 'survey' ? { survey_description: generated.description } : {}),
+            total_points: Math.round(generated.items.reduce((sum, item) => sum + item.points, 0) * 100) / 100,
           })
           if (quizError) throw quizError
 
@@ -848,20 +1007,26 @@ Deno.serve(async (req) => {
             type: item.type,
             prompt_text: item.prompt_text,
             options: item.options,
+            allow_multiple: item.allow_multiple,
+            ...(item.survey_details ? { survey_details: item.survey_details } : {}),
             points: item.points,
             translations: item.translations,
           })))
           if (itemError) throw itemError
 
-          const { error: keyError } = await supabase.from('quiz_item_keys').insert(generated.items.map((item) => ({
-            item_id: item.id,
-            accepted_answers: item.accepted_answers,
-            rubric: item.rubric,
-          })))
-          if (keyError) throw keyError
+          if (sourceMode !== 'survey') {
+            const { error: keyError } = await supabase.from('quiz_item_keys').insert(generated.items.map((item) => ({
+              item_id: item.id,
+              accepted_answers: item.accepted_answers,
+              rubric: item.rubric,
+            })))
+            if (keyError) throw keyError
+          }
 
           const { error: questionUpdateError } = await supabase.from('questions').update({
             title: generated.title,
+            started_at: new Date().toISOString(),
+            answer_seconds: timingSeconds(input.answerSeconds, 600),
             translations: { en: { title: 'AI custom quiz', prompt_text: direction, options: [] } },
           }).eq('id', questionId)
           if (questionUpdateError) throw questionUpdateError
@@ -869,6 +1034,7 @@ Deno.serve(async (req) => {
           const detail = errorDetail(error, 'AI quiz generation failed.')
           console.error('custom quiz generation failed', detail)
           await Promise.all([
+            supabase.from('quizzes').delete().eq('id', quizId),
             fromSharedFile ? Promise.resolve() : supabase.from('screenshots').update({
               ai_status: 'failed',
               screen_summary: { error: detail.slice(0, 500) },
@@ -886,36 +1052,31 @@ Deno.serve(async (req) => {
     }
 
     if (action === 'get_session_custom_quiz_results') {
-      const { data: quizzes, error: quizError } = await supabase.from('quizzes').select('*')
-        .eq('session_id', sessionId).order('created_at')
-      if (quizError) throw quizError
-
-      const quizIds = (quizzes || []).map((quiz) => quiz.id)
+      const quizzes = await readQuizResultPages((from, to) => supabase.from('quizzes').select('*')
+        .eq('session_id', sessionId).order('created_at').order('id').range(from, to))
+      const quizIds = quizzes.map((quiz) => quiz.id)
       if (!quizIds.length) {
         return jsonResponse({ quizzes: [], items: [], attempts: [], answers: [], keys: [] })
       }
 
-      const [{ data: items, error: itemError }, { data: attempts, error: attemptError }] = await Promise.all([
-        supabase.from('quiz_items').select('*').in('quiz_id', quizIds).order('position'),
-        supabase.from('quiz_attempts').select('*').eq('session_id', sessionId).in('quiz_id', quizIds).order('submitted_at'),
+      const attemptsPromise = readQuizResultPages((from, to) => supabase.from('quiz_attempts').select('*')
+        .eq('session_id', sessionId).order('submitted_at').order('id').range(from, to))
+      if (input.attemptsOnly === true) {
+        return jsonResponse({ quizzes, attempts: await attemptsPromise, items: [], answers: [], keys: [] })
+      }
+      const [items, attempts] = await Promise.all([
+        readQuizResultByIds(quizIds, (ids, from, to) => supabase.from('quiz_items').select('*')
+          .in('quiz_id', ids).order('position').order('id').range(from, to)),
+        attemptsPromise,
       ])
-      if (itemError || attemptError) throw itemError || attemptError
 
-      const itemIds = (items || []).map((item) => item.id)
-      const attemptIds = (attempts || []).map((attempt) => attempt.id)
-      const [{ data: keys, error: keyError }, { data: answers, error: answerError }] = await Promise.all([
-        itemIds.length ? supabase.from('quiz_item_keys').select('*').in('item_id', itemIds) : Promise.resolve({ data: [], error: null }),
-        attemptIds.length ? supabase.from('quiz_item_answers').select('*').in('attempt_id', attemptIds).order('created_at') : Promise.resolve({ data: [], error: null }),
+      const [keys, answers] = await Promise.all([
+        readQuizResultByIds(items.map((item) => item.id), (ids, from, to) => supabase.from('quiz_item_keys').select('*')
+          .in('item_id', ids).order('item_id').range(from, to)),
+        readQuizResultByIds(attempts.map((attempt) => attempt.id), (ids, from, to) => supabase.from('quiz_item_answers').select('*')
+          .in('attempt_id', ids).order('created_at').order('id').range(from, to)),
       ])
-      if (keyError || answerError) throw keyError || answerError
-
-      return jsonResponse({
-        quizzes: quizzes || [],
-        items: items || [],
-        attempts: attempts || [],
-        answers: answers || [],
-        keys: keys || [],
-      })
+      return jsonResponse({ quizzes, items, attempts, answers, keys })
     }
 
     if (action === 'get_custom_quiz_results') {
@@ -936,42 +1097,56 @@ Deno.serve(async (req) => {
         }
         return jsonResponse({ message: '找不到自訂測驗。' }, 404)
       }
-      const [{ data: items, error: itemError }, { data: attempts, error: attemptError }, { data: question, error: questionError }] = await Promise.all([
+      const [{ data: items, error: itemError }, attempts, { data: question, error: questionError }] = await Promise.all([
         supabase.from('quiz_items').select('*').eq('quiz_id', quiz.id).order('position'),
-        supabase.from('quiz_attempts').select('*').eq('quiz_id', quiz.id).order('submitted_at'),
+        readQuizResultPages((from, to) => supabase.from('quiz_attempts').select('*').eq('quiz_id', quiz.id)
+          .order('submitted_at').order('id').range(from, to)),
         supabase.from('questions').select('screenshot_id').eq('id', questionId).eq('session_id', sessionId).single(),
       ])
-      if (itemError || attemptError || questionError) throw itemError || attemptError || questionError
+      if (itemError || questionError) throw itemError || questionError
       const itemIds = (items || []).map((item) => item.id)
       const attemptIds = (attempts || []).map((attempt) => attempt.id)
-      const [{ data: keys, error: keyError }, { data: answers, error: answerError }, { data: screenshot, error: screenshotError }] = await Promise.all([
+      const [{ data: keys, error: keyError }, answers, { data: screenshot, error: screenshotError }] = await Promise.all([
         itemIds.length ? supabase.from('quiz_item_keys').select('*').in('item_id', itemIds) : Promise.resolve({ data: [], error: null }),
-        attemptIds.length ? supabase.from('quiz_item_answers').select('*').in('attempt_id', attemptIds) : Promise.resolve({ data: [], error: null }),
+        readQuizResultByIds(attemptIds, (ids, from, to) => supabase.from('quiz_item_answers').select('*')
+          .in('attempt_id', ids).order('id').range(from, to)),
         question.screenshot_id
           ? supabase.from('screenshots').select('*').eq('id', question.screenshot_id).maybeSingle()
           : Promise.resolve({ data: null, error: null }),
       ])
-      if (keyError || answerError || screenshotError) throw keyError || answerError || screenshotError
-      return jsonResponse({ quiz, items: items || [], attempts: attempts || [], answers: answers || [], keys: keys || [], screenshot: screenshot || null })
+      if (keyError || screenshotError) throw keyError || screenshotError
+      const images = (answers || []).flatMap(answer => typeof answer.image_path === 'string' ? [answer.image_path] : [])
+      const links = new Map<string, string>()
+      for (let index = 0; index < images.length; index += 100) {
+        const { data, error } = await supabase.storage.from('interact-exam-answers').createSignedUrls(images.slice(index, index + 100), 3600)
+        if (error) throw error
+        for (const row of data || []) if (row.path && row.signedUrl) links.set(row.path, row.signedUrl)
+      }
+      return jsonResponse({ quiz, items: items || [], attempts: attempts || [],
+        answers: (answers || []).map(answer => ({ ...answer, ...(answer.image_path ? { image_url: links.get(answer.image_path) || null } : {}) })),
+        keys: keys || [], screenshot: screenshot || null })
     }
 
     if (action === 'update_custom_quiz_key') {
       const questionId = input.questionId
       const itemId = input.itemId
-      const acceptedAnswers = normalizedOptions(input.acceptedAnswers).slice(0, 12)
+      const acceptedAnswers = Array.isArray(input.acceptedAnswers)
+        ? [...new Set(input.acceptedAnswers.filter((answer: unknown): answer is string => typeof answer === 'string').map((answer: string) => answer.trim()).filter(Boolean))].slice(0, 30)
+        : []
       if (!validUuid(questionId) || !validUuid(itemId) || !acceptedAnswers.length) {
         return jsonResponse({ message: '請提供有效的題目與正確答案。' }, 400)
       }
-      const { data: quiz, error: quizError } = await supabase.from('quizzes').select('id')
+      const { data: quiz, error: quizError } = await supabase.from('quizzes').select('id, graded, total_points')
         .eq('question_id', questionId).eq('session_id', sessionId).maybeSingle()
       if (quizError) throw quizError
       if (!quiz) return jsonResponse({ message: '找不到自訂測驗。' }, 404)
+      if (quiz.graded === false) return jsonResponse({ message: '這份問卷不計分。' }, 409)
       const { data: item, error: itemError } = await supabase.from('quiz_items').select('*')
         .eq('id', itemId).eq('quiz_id', quiz.id).maybeSingle()
       if (itemError) throw itemError
       if (!item) return jsonResponse({ message: '找不到測驗題目。' }, 404)
-      if (item.type === 'multiple_choice' && (acceptedAnswers.length !== 1 || !item.options.includes(acceptedAnswers[0]))) {
-        return jsonResponse({ message: '正確答案必須是題目中的一個選項。' }, 400)
+      if (item.type === 'multiple_choice' && ((!item.allow_multiple && acceptedAnswers.length !== 1) || acceptedAnswers.some(answer => !item.options.includes(answer)))) {
+        return jsonResponse({ message: '正確答案必須符合題目的選項與單選或複選設定。' }, 400)
       }
       const { error: keyError } = await supabase.from('quiz_item_keys')
         .update({ accepted_answers: acceptedAnswers }).eq('item_id', itemId)
@@ -1007,8 +1182,8 @@ Deno.serve(async (req) => {
           const values: Record<string, unknown> = { total_score: totalScore }
           if (isChoiceOnlyQuiz) {
             values.feedback = {
-              zh_tw: `本次選擇題得分 ${totalScore}/100。`,
-              en: `Multiple-choice score: ${totalScore}/100.`,
+              zh_tw: `本次選擇題得分 ${totalScore}/${quiz.total_points}。`,
+              en: `Multiple-choice score: ${totalScore}/${quiz.total_points}.`,
             }
           }
           const { error } = await supabase.from('quiz_attempts').update(values).eq('id', attemptId)
@@ -1031,13 +1206,13 @@ Deno.serve(async (req) => {
         return jsonResponse({ message: '截圖路徑不正確。' }, 400)
       }
 
-      const options = type === 'rating' ? RATING_OPTIONS : normalizedOptions(input.options)
+      let options = type === 'rating' ? RATING_OPTIONS : normalizedOptions(input.options)
       const allowMultiple = Boolean(input.allowMultiple) && ['poll', 'multiple_choice'].includes(type)
       const prepareSeconds = spokenTypes.has(type) ? timingSeconds(input.prepareSeconds, 300) : null
       const answerSeconds = timedTypes.has(type) ? timingSeconds(input.answerSeconds, 600) : null
       // How many points one student may drop. Only a hotspot reads it, so every
       // other type stores null rather than a number nothing will ever honour.
-      const maxPins = type === 'hotspot' ? Math.min(10, Math.max(1, Number(input.maxPins) || 1)) : null
+      const maxPins = type === 'hotspot' ? Math.min(10, Math.max(1, Math.trunc(Number(input.maxPins)) || 1)) : null
       // Matching keeps its selectable side apart from its prompts: both are
       // visible, only the pairing between them is secret.
       const choices = type === 'matching' ? normalizedOptions(input.choices) : []
@@ -1048,7 +1223,7 @@ Deno.serve(async (req) => {
       // are about the pieces, and for a sliced ordering the original gives it
       // away. A board asks because a topic is often just a question in words,
       // with nothing on screen worth sending.
-      const shareScreenshot = ['ordering', 'matching', 'board'].includes(type)
+      const shareScreenshot = ['ordering', 'matching', 'board', 'multiple_choice', 'poll'].includes(type)
         ? Boolean(input.shareScreenshot)
         : true
       // A 討論板 is the dispatch screen with replies switched on, so it is the
@@ -1140,7 +1315,6 @@ Deno.serve(async (req) => {
       }
       // Image tiles have no words to translate, and handing a list of URLs to the
       // translator wastes a call to get the same URLs back.
-      const translatable = options.some((option) => option.startsWith('http')) ? [] : options
       const { data: objectList, error: objectError } = await supabase.storage
         .from('interact-screenshots')
         .list(`sessions/${sessionId}/screenshots`, { search: `${screenshotId}.`, limit: 2 })
@@ -1149,6 +1323,14 @@ Deno.serve(async (req) => {
         return jsonResponse({ message: '找不到已上傳的截圖。' }, 400)
       }
 
+      if (input.inferOptions === true && (type === 'poll' || type === 'multiple_choice')) {
+        const { data: imageUrl } = supabase.storage.from('interact-screenshots').getPublicUrl(storagePath)
+        const inferred = await inferChoiceQuestion(imageUrl.publicUrl, promptText, type)
+        options = normalizedOptions(inferred.options)
+        if (options.length < 2 || !inferred.prompt) return jsonResponse({ message: '無法從截圖辨識完整選項，請填寫選項後再派送。' }, 400)
+        promptText ||= inferred.prompt
+      }
+      const translatable = options.some((option) => option.startsWith('http')) ? [] : options
       if (type === 'rating') {
         const { data: imageUrl } = supabase.storage.from('interact-screenshots').getPublicUrl(storagePath)
         promptText = await generateRatingPrompt(imageUrl.publicUrl, promptText)
@@ -1211,7 +1393,9 @@ Deno.serve(async (req) => {
           allow_multiple: allowMultiple,
           prepare_seconds: prepareSeconds,
           answer_seconds: answerSeconds,
+          ...(spokenTypes.has(type) && input.audioAiGrading === false ? { audio_ai_grading: false } : {}),
           max_pins: maxPins,
+          ...(type === 'hotspot' && input.liveHotspot === true ? { hotspot_live: true } : {}),
           choices,
           sentence_mode: sentenceMode,
           share_screenshot: shareScreenshot,
@@ -1296,9 +1480,13 @@ Deno.serve(async (req) => {
       if (currentError) throw currentError
       if (!current || current.status !== 'active') return jsonResponse({ message: '課堂已結束。' }, 409)
       const { data: target, error: targetError } = await supabase
-        .from('questions').select('id, type').eq('id', questionId).eq('session_id', sessionId).maybeSingle()
+        .from('questions').select('id, type, status, hotspot_live').eq('id', questionId).eq('session_id', sessionId).maybeSingle()
       if (targetError) throw targetError
       if (!target) return jsonResponse({ message: '找不到題目。' }, 404)
+
+      if (target.hotspot_live && target.status === 'stopped') {
+        return jsonResponse({ message: '此題已鎖定，請使用「再做一次」。' }, 409)
+      }
 
       const recalledAt = new Date().toISOString()
       const { error: stopError } = await supabase.from('questions')
@@ -1357,6 +1545,7 @@ Deno.serve(async (req) => {
         .eq('id', questionId)
         .eq('session_id', sessionId)
         .eq('status', 'stopped')
+        .eq('hotspot_live', false)
         .select('*')
         .maybeSingle()
       if (error) throw error
@@ -1404,9 +1593,10 @@ Deno.serve(async (req) => {
         return jsonResponse({ message: '這題已經不是目前的題目，請重新派送。' }, 409)
       }
       const { data: existing, error: existingError } = await supabase
-        .from('questions').select('answer_round').eq('id', questionId).eq('session_id', sessionId).maybeSingle()
+        .from('questions').select('answer_round, hotspot_live').eq('id', questionId).eq('session_id', sessionId).maybeSingle()
       if (existingError) throw existingError
       if (!existing) return jsonResponse({ message: '找不到題目。' }, 404)
+      if (existing.hotspot_live) return jsonResponse({ message: '請使用「再做一次」開啟新的圖上點選。' }, 409)
       const { data, error } = await supabase
         .from('questions')
         .update({
@@ -1426,6 +1616,42 @@ Deno.serve(async (req) => {
       return jsonResponse({ question: data })
     }
 
+    if (action === 'grade_recording_manually') {
+      const score = input.score
+      if (!validUuid(input.questionId) || !validUuid(input.responseId) || typeof score !== 'number' || !Number.isFinite(score) || score < 0 || score > 100) {
+        return jsonResponse({ message: '請輸入 0 到 100 分。' }, 400)
+      }
+      const { data: question, error: questionError } = await supabase.from('questions').select('type,audio_ai_grading,answer_round')
+        .eq('id', input.questionId).eq('session_id', sessionId).maybeSingle()
+      if (questionError) throw questionError
+      if (!question || !spokenTypes.has(question.type) || question.audio_ai_grading !== false) return jsonResponse({ message: '這題未設定為教師評分。' }, 409)
+      const { data: response, error } = await supabase.from('audio_responses')
+        .update({ score: Math.round(score), analysis_status: 'success', analyzed_at: new Date().toISOString() })
+        .eq('id', input.responseId).eq('question_id', input.questionId).eq('session_id', sessionId).select('participant_id').maybeSingle()
+      if (error) throw error
+      if (!response) return jsonResponse({ message: '找不到錄音作答。' }, 404)
+      const { error: syncError } = await supabase.from('answers').update({ answer_text: '[教師已評分]' })
+        .eq('question_id', input.questionId).eq('participant_id', response.participant_id)
+        .eq('round', question.answer_round)
+      if (syncError) throw syncError
+      notifyScoreSourceChanged(supabase, sessionId, 'audio')
+      return jsonResponse({ score: Math.round(score) })
+    }
+
+    if (action === 'get_session_audio_scores') {
+      const responses = []
+      for (let offset = 0;; offset += 500) {
+        const { data, error } = await supabase.from('audio_responses')
+          .select('question_id, participant_id, submitted_at, score, analysis_status')
+          .eq('session_id', sessionId).eq('analysis_status', 'success').not('score', 'is', null)
+          .order('id').range(offset, offset + 499)
+        if (error) throw error
+        responses.push(...data)
+        if (data.length < 500) break
+      }
+      return jsonResponse({ responses })
+    }
+
     if (action === 'get_recording_results') {
       const questionId = input.questionId
       if (!validUuid(questionId)) return jsonResponse({ message: '題目資料格式不正確。' }, 400)
@@ -1439,7 +1665,7 @@ Deno.serve(async (req) => {
       if (!question || !['pronunciation', 'oral_response'].includes(question.type)) {
         return jsonResponse({ message: '找不到錄音題目。' }, 404)
       }
-      if (question.status === 'active') return jsonResponse({ responses: [] })
+
 
       const { data: responses, error } = await supabase
         .from('audio_responses')
@@ -1475,25 +1701,137 @@ Deno.serve(async (req) => {
     // Everything the enlarged 圖上點選 window draws. It runs in its own
     // BrowserWindow with no presenter page under it, so it fetches its own copy
     // rather than being handed one.
-    if (action === 'get_hotspot_result') {
+    if (action === 'set_hotspot_pins_paused') {
+      if (!validUuid(input.questionId) || typeof input.paused !== 'boolean') {
+        return jsonResponse({ message: '圖釘鎖定設定不正確。' }, 400)
+      }
+      const { data, error } = await supabase.from('questions')
+        .update({ hotspot_pins_paused: input.paused }).eq('session_id', sessionId)
+        .eq('id', input.questionId).eq('hotspot_live', true).eq('status', 'active')
+        .select('hotspot_pins_paused').maybeSingle()
+      if (error) throw error
+      if (!data) return jsonResponse({ message: '目前無法切換圖釘鎖定。' }, 409)
+      return jsonResponse({ paused: data.hotspot_pins_paused })
+    }
+
+    if (action === 'award_hotspot_stage') {
+      const areas = hotspotAreas(input.areas, 1)
+      if (!validUuid(input.questionId) || !validUuid(input.stageId) || !areas) return jsonResponse({ message: '正解區域格式不正確。' }, 400)
+      const { data, error } = await supabase.rpc('award_hotspot_stage', {
+        target_session: sessionId, target_question: input.questionId, stage_id: input.stageId, area: areas[0],
+      })
+      if (error) throw error
+      if (!data) return jsonResponse({ message: '這一題已達框選上限，或已使用舊版計分。' }, 409)
+      notifyHotspotScored(supabase, sessionId, input.questionId)
+      return jsonResponse({ confirmed: true })
+    }
+
+    if (['get_hotspot_result', 'preview_hotspot_score', 'confirm_hotspot_score'].includes(action)) {
       const questionId = input.questionId
       if (!validUuid(questionId)) return jsonResponse({ message: '題目資料格式不正確。' }, 400)
       const { data: question, error: questionError } = await supabase
         .from('questions')
-        .select('id, type, title, prompt_text, max_pins, answer_round, screenshot_id')
+        .select('id, type, title, prompt_text, max_pins, answer_round, screenshot_id, status, hotspot_live, hotspot_pins_paused, sessions!questions_session_id_fkey!inner(anonymous_enabled)')
         .eq('id', questionId).eq('session_id', sessionId).maybeSingle()
       if (questionError) throw questionError
       if (!question || question.type !== 'hotspot') return jsonResponse({ message: '這一題不是圖上點選。' }, 404)
+      if (action !== 'get_hotspot_result' && !question.hotspot_live) return jsonResponse({ message: '這一題使用手動送出。' }, 409)
+      if (action !== 'get_hotspot_result' && question.status !== 'stopped') {
+        return jsonResponse({ message: '請先鎖定圖釘，再進行計分。' }, 409)
+      }
 
-      const [{ data: answers, error: answerError }, { data: shot }] = await Promise.all([
-        supabase.from('answers').select('participant_id, participant_name, answer_values, round')
-          .eq('question_id', questionId).eq('session_id', sessionId).order('submitted_at'),
-        question.screenshot_id
-          ? supabase.from('screenshots').select('public_url').eq('id', question.screenshot_id).maybeSingle()
-          : Promise.resolve({ data: null }),
-      ])
-      if (answerError) throw answerError
-      return jsonResponse({ question, answers: answers || [], imageUrl: shot?.public_url || null })
+      // Read the scorecard first so a visible confirmation always has its
+      // committed answer grades in the snapshot that follows.
+      const { data: scorecard, error: scoreError } = action === 'get_hotspot_result' && question.hotspot_live
+        ? await supabase.from('hotspot_scorecards').select('*').eq('question_id', questionId).maybeSingle()
+        : { data: null, error: null }
+      if (scoreError) throw scoreError
+
+      type ResponsePins = { participant_id: string; participant_name: string; answer_values: string[] | null; round: number; hotspot_score?: number | null; device_number?: number }
+      const showingDrafts = question.hotspot_live && question.status === 'active'
+      const answers: ResponsePins[] = []
+      for (let offset = 0;; offset += 500) {
+        if (showingDrafts) {
+          const { data, error } = await supabase.from('hotspot_pins')
+            .select('participant_id, positions, participants!inner(name)')
+            .eq('question_id', questionId).is('participants.removed_at', null)
+            .order('participant_id').range(offset, offset + 499)
+          if (error) throw error
+          for (const draft of data) {
+            const person = draft.participants as unknown as { name: string }
+            if (draft.positions.length) answers.push({
+              participant_id: draft.participant_id, participant_name: person.name, answer_values: draft.positions, round: question.answer_round,
+            })
+          }
+          if (data.length < 500) break
+        } else {
+          const { data, error } = await supabase.from('answers').select('participant_id, participant_name, answer_values, round, hotspot_score')
+            .eq('question_id', questionId).eq('session_id', sessionId).eq('round', question.answer_round)
+            .order('participant_id').range(offset, offset + 499)
+          if (error) throw error
+          answers.push(...data)
+          if (data.length < 500) break
+        }
+      }
+
+      const scoresFor = (areas: HotspotArea[]) => answers.map(answer => ({
+        participant_id: answer.participant_id,
+        hits: hotspotHits(answer.answer_values || [], areas),
+      }))
+
+      if (action === 'preview_hotspot_score' || action === 'confirm_hotspot_score') {
+        const areas = hotspotAreas(input.areas, question.max_pins || 1)
+        if (!areas) return jsonResponse({ message: '正解區域格式不正確。' }, 400)
+        const scores = scoresFor(areas)
+        if (action === 'preview_hotspot_score') return jsonResponse({ scores })
+        const { data: confirmed, error } = await supabase.rpc('confirm_hotspot_score', {
+          target_session: sessionId, target_question: questionId, areas, scores,
+        })
+        if (error) throw error
+        return jsonResponse({ confirmed })
+      }
+
+      if (showingDrafts && scorecard) {
+        const byStudent = new Map(answers.map(row => [row.participant_id, row]))
+        for (let offset = 0; ; offset += 500) {
+          const { data: grades, error } = await supabase.from('answers')
+            .select('participant_id,participant_name,answer_values,round,hotspot_score').eq('question_id', questionId)
+            .eq('session_id', sessionId).eq('round', question.answer_round).order('participant_id').range(offset, offset + 499)
+          if (error) throw error
+          for (const grade of grades) {
+            const draft = byStudent.get(grade.participant_id)
+            if (draft) draft.hotspot_score = grade.hotspot_score
+            else answers.push(grade)
+          }
+          if (grades.length < 500) break
+        }
+      }
+      const { data: separated, error: separatedError } = await supabase.from('participants')
+        .select('id, name').eq('session_id', sessionId).eq('identity_separated', true).is('removed_at', null)
+        .order('joined_at').order('id')
+      if (separatedError) throw separatedError
+      const deviceCounts = new Map<string, number>()
+      const pinsByParticipant = new Map(answers.map(answer => [answer.participant_id, answer]))
+      for (const participant of separated || []) {
+        const name = participant.name.trim().toLowerCase()
+        const number = (deviceCounts.get(name) || 0) + 1
+        deviceCounts.set(name, number)
+        const answer = pinsByParticipant.get(participant.id)
+        if (answer) answer.device_number = number
+      }
+      const { data: shot, error: shotError } = question.screenshot_id
+        ? await supabase.from('screenshots').select('public_url').eq('id', question.screenshot_id).maybeSingle()
+        : { data: null, error: null }
+      if (shotError) throw shotError
+      return jsonResponse({
+        question, answers, anonymousEnabled: (question.sessions as unknown as { anonymous_enabled: boolean }).anonymous_enabled,
+        imageUrl: shot?.public_url || null,
+        scorecard: scorecard ? {
+          areas: scorecard.areas,
+          legacy: !scorecard.scored_at,
+          scores: answers.map(answer => ({ participant_id: answer.participant_id, hits: (answer.hotspot_score ?? 0) / 2 })),
+        } : null,
+      })
     }
 
     // Everything a 討論板 needs on the presenter's side. Read on the service
@@ -1776,6 +2114,27 @@ Deno.serve(async (req) => {
       return jsonResponse({ ok: true })
     }
 
+    if (action === 'award_group_points') {
+      if (!validUuid(input.requestId) || !input.awards || typeof input.awards !== 'object' || Array.isArray(input.awards)) {
+        return jsonResponse({ message: '分組加分資料不正確。' }, 400)
+      }
+      const { data, error } = await supabase.rpc('award_classroom_groups', {
+        target_session: sessionId, batch_id: input.requestId, awards: input.awards,
+      })
+      if (error?.code === 'P0001') return jsonResponse({ message: error.message }, 400)
+      if (error) throw error
+      return jsonResponse({ ok: true, count: data })
+    }
+
+    if (action === 'split_participant_devices') {
+      if (!validUuid(input.participantId)) return jsonResponse({ message: '學員資料格式不正確。' }, 400)
+      const { data, error } = await supabase.rpc('split_classroom_devices', {
+        target_session: sessionId, actor: input.participantId,
+      })
+      if (error) throw error
+      return jsonResponse({ ok: true, count: data })
+    }
+
     if (action === 'award_participant_point') {
       const participantId = input.participantId
       if (!validUuid(participantId)) return jsonResponse({ message: '學員資料格式不正確。' }, 400)
@@ -1938,6 +2297,21 @@ Deno.serve(async (req) => {
           .from('interact-files')
           .remove(transferPaths.slice(index, index + 100))
         if (storageError) throw storageError
+      }
+      const teacherPaths = await listStorageFiles(supabase, 'interact-teacher-files', filePrefix)
+      for (let index = 0; index < teacherPaths.length; index += 100) {
+        const { error } = await supabase.storage.from('interact-teacher-files').remove(teacherPaths.slice(index, index + 100))
+        if (error) throw error
+      }
+      for (const [bucket, prefix] of [
+        ['interact-exam-answers', `sessions/${sessionId}`],
+        ['interact-screenshots', `sessions/${sessionId}/screenshots`],
+      ]) {
+        const remainingPaths = await listStorageFiles(supabase, bucket, prefix)
+        for (let index = 0; index < remainingPaths.length; index += 100) {
+          const { error } = await supabase.storage.from(bucket).remove(remainingPaths.slice(index, index + 100))
+          if (error) throw error
+        }
       }
       const { data: deletedSession, error: deleteError } = await supabase
         .from('sessions')

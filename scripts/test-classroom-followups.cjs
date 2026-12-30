@@ -38,7 +38,8 @@ async function audioCase(answerSeconds) {
     navigator: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }) } },
     window: { setInterval: () => 1, clearInterval() {} }, URL: { createObjectURL: () => 'blob:preview', revokeObjectURL: url => revoked.push(url) },
     require: name => name === 'react' ? hooks : name.includes('/audio') ? { recordingToWav: async () => new Blob(['wav']) }
-      : name.includes('questionTiming') ? { formatSeconds: String } : name.includes('participantI18n') ? { participantText: (_locale, key) => key } : require(name),
+      : name.includes('questionTiming') ? { formatSeconds: String } : name.includes('participantI18n') ? { participantText: (_locale, key) => key }
+      : name === './PronunciationFeedback' ? load('src/components/PronunciationFeedback.tsx') : require(name),
   })
   const props = { question: { id: 'q', type: 'oral_response', status: 'active', answer_seconds: answerSeconds, prepare_seconds: null }, busy: false, response: null,
     onSubmit: async () => { submitted++ } }
@@ -85,11 +86,19 @@ async function main() {
     answers: [20, 10, null].map((score, i) => ({ attempt_id: `attempt${i}`, item_id: 'item', score })) }
   const stats = quizItemStats(results, 'item')
   assert.equal(stats.correct, 1); assert.equal(stats.wrong.length, 1); assert.equal(stats.pending, 1); assert.equal(stats.missing, 1)
-  const quizModule = load('src/components/CustomQuizResult.tsx', { require: name => name.includes('quizItemStats') ? { quizItemStats } : name.includes('QuestionStopControl') ? {} : require(name) })
+  const surveyAnswer = load('src/lib/surveyAnswer.ts')
+  const quizModule = load('src/components/CustomQuizResult.tsx', { require: name => name.includes('quizItemStats') ? { quizItemStats } : name.includes('surveyAnswer') ? surveyAnswer : name.includes('QuestionStopControl') || name.includes('questionTiming') ? {} : require(name) })
   const html = renderToStaticMarkup(React.createElement(quizModule.QuizAnswerEditor, { results, draftAnswers: {}, busyItemId: '', showAnswers: false, onUpdateAnswer() {}, onDraftChange() {} }))
   assert(html.includes('匿名學員 2')); assert(!html.includes('PrivateName1')); assert(html.includes('答錯／未滿分'))
   const named = renderToStaticMarkup(React.createElement(quizModule.QuizAnswerEditor, { results, draftAnswers: {}, busyItemId: '', showAnswers: false, anonymousEnabled: false, onUpdateAnswer() {}, onDraftChange() {} }))
   assert(named.includes('PrivateName1'))
+  const survey = { ...results, quiz: { graded: false },
+    items: [{ ...results.items[0], survey_details: { matrix_rows: ['課程內容', '講師引導'] } }],
+    answers: [{ id: 'survey-answer', attempt_id: 'attempt0', item_id: 'item', score: null, answer_values: ['A', 'A'] }] }
+  const surveyMarkup = renderToStaticMarkup(React.createElement(quizModule.QuizAnswerEditor, { results: survey, draftAnswers: {}, busyItemId: '', showAnswers: false, onUpdateAnswer() {}, onDraftChange() {} }))
+  assert(surveyMarkup.includes('已填答 1 人'))
+  assert(surveyMarkup.includes('課程內容：A') && surveyMarkup.includes('講師引導：A'))
+  assert(!surveyMarkup.includes('答對') && !surveyMarkup.includes('待評'))
 
   await audioCase(null); await audioCase(30)
   // Exercise the actual privacy-scoped student endpoint with no network writes.

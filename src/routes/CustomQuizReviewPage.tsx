@@ -5,6 +5,7 @@ import { QuizAnswerEditor } from '../components/CustomQuizResult'
 import type { QuizReviewProps } from '../components/CustomQuizResult'
 import { getPresenterToken } from '../lib/presenterAuth'
 import { requireSupabase } from '../lib/supabase'
+import { useSessionAnonymity } from '../lib/useSessionAnonymity'
 import type { PresenterQuizResults } from '../types'
 
 async function functionErrorMessage(error: unknown, fallback: string) {
@@ -27,19 +28,7 @@ export function CustomQuizReviewPage() {
   const [draftAnswers, setDraftAnswers] = useState<Record<string, string>>({})
   const [showAnswers, setShowAnswers] = useState(false)
   const [error, setError] = useState('')
-  const [anonymousEnabled, setAnonymousEnabled] = useState(true)
-
-  useEffect(() => {
-    let active = true
-    const supabase = requireSupabase()
-    const read = () => void supabase.from('sessions').select('anonymous_enabled').eq('id', sessionId).maybeSingle()
-      .then(({ data }) => { if (active && data) setAnonymousEnabled(data.anonymous_enabled !== false) })
-    read()
-    const channel = supabase.channel(`quiz-review-anonymous:${sessionId}:${questionId}`)
-      .on('postgres_changes', { event: 'UPDATE', schema: 'interact', table: 'sessions', filter: `id=eq.${sessionId}` }, read)
-      .subscribe()
-    return () => { active = false; void supabase.removeChannel(channel) }
-  }, [sessionId, questionId])
+  const anonymousEnabled = useSessionAnonymity(sessionId, `quiz:${questionId}`)
 
   const loadQuiz = useCallback(async () => {
     const presenterToken = getPresenterToken(sessionId)
@@ -121,11 +110,11 @@ export function CustomQuizReviewPage() {
             </aside>
           )}
           <section className="custom-quiz-question-panel">
-            <h2>題目與正確答案</h2>
-            <label className="show-answers-toggle">
+            <h2>{results.quiz?.graded === false ? '題目與回覆' : '題目與正確答案'}</h2>
+            {results.quiz?.graded !== false && <label className="show-answers-toggle">
               <input checked={showAnswers} type="checkbox" onChange={(event) => setShowAnswers(event.target.checked)} />
               顯示正確答案，若 AI 錯判答案請自行更正
-            </label>
+            </label>}
             <QuizAnswerEditor {...reviewProps} />
           </section>
         </div>

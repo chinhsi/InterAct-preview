@@ -1,7 +1,7 @@
 import { ManualClassroomGroups } from '../components/ManualClassroomGroups'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useParams } from 'react-router-dom'
-import { ArrowDownWideNarrow, CircleCheck, ClipboardList, Hand, Network, Plus, UserMinus, Users, X } from 'lucide-react'
+import { ArrowDownWideNarrow, CircleCheck, ClipboardList, Hand, Link2, Network, Plus, UserMinus, Users, X } from 'lucide-react'
 import { ConfirmDialog } from '../components/ConfirmDialog'
 import { RosterManager } from '../components/RosterManager'
 import { getPresenterToken } from '../lib/presenterAuth'
@@ -9,16 +9,19 @@ import { isSupabaseConfigured, requireSupabase } from '../lib/supabase'
 import { useSessionPresence } from '../lib/useSessionPresence'
 import { buzzerWinsFrom, participationRows } from '../lib/participation'
 import { getRoster, getSessionRosterId, matchRoster } from '../lib/classRoster'
+import { readScoreRows } from '../lib/realtimeSnapshot'
 import type { ClassRoster } from '../lib/classRoster'
-import type { ParticipationRow } from '../lib/participation'
-import type { Answer, BoardPost, FileResponse, Message, Participant, ParticipantPoint, Question, Session, SessionCustomQuizResults, SessionEvent } from '../types'
+import type { ParticipationAudio, ParticipationRow } from '../lib/participation'
+import type { Answer, BoardPost, ClassroomGroup, FileResponse, Message, Participant, ParticipantPoint, Question, Session, SessionCustomQuizResults, SessionEvent } from '../types'
 
-type SortMode = 'engagement' | 'name' | 'joined'
+const sortModes = ['engagement', 'name', 'joined', 'group'] as const
+type SortMode = typeof sortModes[number]
 
 const sortLabels: Record<SortMode, string> = {
   engagement: '參與積極度',
   name: '姓名',
   joined: '加入順序',
+  group: '組別',
 }
 
 function minutes(ms: number) {
@@ -34,6 +37,7 @@ type RosterRow = {
   name: string
   studentNo: string
   unit: string
+  group: (ClassroomGroup & { order: number }) | undefined
   // Null for a name on the list that nobody has joined under.
   participation: ParticipationRow | null
   online: boolean
@@ -57,6 +61,7 @@ export function RosterPage() {
   // is actually on.
   const [session, setSession] = useState<Session | null>(null)
   const [uploadMarks, setUploadMarks] = useState<FileResponse[]>([])
+  const [audioMarks, setAudioMarks] = useState<ParticipationAudio[]>([])
   const [events, setEvents] = useState<SessionEvent[]>([])
   const [sort, setSort] = useState<SortMode>('engagement')
   const [roster, setRoster] = useState<ClassRoster | null>(null)
@@ -78,30 +83,26 @@ export function RosterPage() {
   const load = useCallback(async () => {
     if (!isSupabaseConfigured || !sessionId) return
     const supabase = requireSupabase()
-    const [p, q, a, m, e, pt, s] = await Promise.all([
-      supabase.from('participants').select('*').eq('session_id', sessionId).order('joined_at').limit(5000),
-      supabase.from('questions').select('*').eq('session_id', sessionId).order('created_at').limit(500),
-      supabase.from('answers').select('*').eq('session_id', sessionId).limit(10000),
-      supabase.from('messages').select('*').eq('session_id', sessionId).limit(5000),
-      supabase.from('session_events').select('*').eq('session_id', sessionId).eq('event_type', 'buzzer').limit(2000),
-      supabase.from('participant_points').select('*').eq('session_id', sessionId).limit(5000),
-      supabase.from('sessions').select('*').eq('id', sessionId).maybeSingle(),
-    ])
-    // Someone the presenter removed keeps their row, because everything they
-    // answered hangs off it, but they are no longer in the class.
-    setParticipants(((p.data || []) as Participant[]).filter((entry) => !entry.removed_at))
-    setQuestions((q.data || []) as Question[])
-    setAnswers((a.data || []) as Answer[])
-    setMessages((m.data || []) as Message[])
-    setEvents((e.data || []) as SessionEvent[])
-    setPoints((pt.data || []) as ParticipantPoint[])
-    setSession((s.data || null) as Session | null)
-    // Say so rather than showing a zero. A missing grant on this table comes back
-    // as an error here and an empty array, so the + button appeared to do nothing
-    // while every tap was in fact being recorded — the failure looked like a
-    // broken button instead of a database that had not been brought up to date.
-    if (pt.error) {
-      setError('讀不到加分紀錄，可能是資料庫還沒更新。請到系統設定重跑一次自動部署。')
+    try {
+      const [p, q, a, m, e, pt, s] = await Promise.all([
+        readScoreRows<Participant>((start, end) => supabase.from('participants').select('*').eq('session_id', sessionId).order('joined_at').order('id').range(start, end)),
+        readScoreRows<Question>((start, end) => supabase.from('questions').select('*').eq('session_id', sessionId).order('created_at').order('id').range(start, end)),
+        readScoreRows<Answer>((start, end) => supabase.from('answers').select('*').eq('session_id', sessionId).order('id').range(start, end)),
+        readScoreRows<Message>((start, end) => supabase.from('messages').select('*').eq('session_id', sessionId).order('id').range(start, end)),
+        readScoreRows<SessionEvent>((start, end) => supabase.from('session_events').select('*').eq('session_id', sessionId).eq('event_type', 'buzzer').order('id').range(start, end)),
+        readScoreRows<ParticipantPoint>((start, end) => supabase.from('participant_points').select('*').eq('session_id', sessionId).order('id').range(start, end)),
+        supabase.from('sessions').select('*').eq('id', sessionId).maybeSingle(),
+      ])
+      if (s.error) throw s.error
+      setParticipants(p.filter(entry => !entry.removed_at))
+      setQuestions(q)
+      setAnswers(a)
+      setMessages(m)
+      setEvents(e)
+      setPoints(pt)
+      setSession(s.data as Session | null)
+    } catch {
+      setError('無法更新本場分數，請確認連線與後端部署。')
       return
     }
 
@@ -110,20 +111,24 @@ export function RosterPage() {
     // would be wrong without them.
     const presenterToken = getPresenterToken(sessionId)
     if (!presenterToken) return
-    const [quizResult, uploadResult, boardResult] = await Promise.all([
+    const [quizResult, uploadResult, audioResult, boardResult] = await Promise.all([
       supabase.functions.invoke('presenter-action', {
-        body: { action: 'get_session_custom_quiz_results', sessionId, presenterToken },
+        body: { action: 'get_session_custom_quiz_results', sessionId, presenterToken, attemptsOnly: true },
       }),
       supabase.functions.invoke('presenter-action', {
         body: { action: 'get_file_responses', sessionId, presenterToken },
+      }),
+      supabase.functions.invoke('presenter-action', {
+        body: { action: 'get_session_audio_scores', sessionId, presenterToken },
       }),
       supabase.functions.invoke('presenter-action', {
         body: { action: 'get_session_board_posts', sessionId, presenterToken },
       }),
     ])
     if (quizResult.data) setQuiz(quizResult.data as SessionCustomQuizResults)
-    setUploadMarks((uploadResult.data?.responses || []) as FileResponse[])
-    setBoardPosts((boardResult.data?.posts || []) as BoardPost[])
+    if (!audioResult.error && Array.isArray(audioResult.data?.responses)) setAudioMarks(audioResult.data.responses)
+    if (!uploadResult.error && Array.isArray(uploadResult.data?.responses)) setUploadMarks(uploadResult.data.responses as FileResponse[])
+    if (!boardResult.error && Array.isArray(boardResult.data?.posts)) setBoardPosts(boardResult.data.posts as BoardPost[])
   }, [sessionId])
 
   // A class of 145 writes last_seen_at 4.8 times a second between them, and
@@ -180,6 +185,9 @@ export function RosterPage() {
     }
     channel.on('postgres_changes', { event: 'UPDATE', schema: 'interact', table: 'sessions', filter: `id=eq.${sessionId}` }, scheduleLoad)
     channel.subscribe()
+    const scoresChannel = supabase.channel(`standings:${sessionId}`)
+      .on('broadcast', { event: 'score_sources_changed' }, scheduleLoad)
+      .subscribe()
     // Attention is reported on a heartbeat rather than as a row change, so the
     // figures need a nudge to stay current.
     const timer = window.setInterval(() => void load(), 20_000)
@@ -187,6 +195,7 @@ export function RosterPage() {
       window.clearInterval(timer)
       if (reloadTimer.current !== null) window.clearTimeout(reloadTimer.current)
       void supabase.removeChannel(channel)
+      void supabase.removeChannel(scoresChannel)
     }
   }, [applyParticipant, load, scheduleLoad, sessionId])
 
@@ -209,20 +218,37 @@ export function RosterPage() {
     return totals
   }, [points])
 
+  const groupState = session?.classroom_groups
+  const splitDeviceNumbers = useMemo(() => {
+    const numbers = new Map<string, number>()
+    const counts = new Map<string, number>()
+    const separated = participants.filter(participant => participant.identity_separated)
+      .sort((a, b) => a.joined_at.localeCompare(b.joined_at) || a.id.localeCompare(b.id))
+    for (const participant of separated) {
+      const name = participant.name.trim().toLowerCase()
+      const number = (counts.get(name) || 0) + 1
+      counts.set(name, number)
+      numbers.set(participant.id, number)
+    }
+    return numbers
+  }, [participants])
+
   const rows = useMemo(() => {
     const computed = participationRows({
-      // The class is running, so the absence clock runs to now.
       endedAt: null,
       participants,
       questions,
       answers,
       messages,
       quizAttempts: quiz?.attempts || [],
+      ungradedQuizQuestionIds: quiz?.quizzes?.filter(item => item.graded === false).map(item => item.question_id),
       buzzerWins: buzzerWinsFrom(events),
       uploadMarks,
+      audioMarks,
       boardPosts,
     })
     const byParticipantId = new Map(computed.map((row) => [row.participant.id, row]))
+    const groupsById = new Map(groupState?.groups.map((group, order) => [group.id, { ...group, order }]))
     const online = (participantId: string | null) => Boolean(participantId) && onlineParticipantIds.includes(participantId as string)
 
     const toRow = (
@@ -237,6 +263,7 @@ export function RosterPage() {
       name,
       studentNo,
       unit,
+      group: participation ? groupsById.get(groupState?.members[participation.participant.id] ?? '') : undefined,
       participation,
       online: online(participation?.participant.id || null),
       onRoster,
@@ -270,7 +297,7 @@ export function RosterPage() {
   // boardPosts belongs here: the cards arrive from their own call, so a memo
   // that did not watch them left 未作答 wrong until something else happened to
   // change and force a recompute.
-  }, [answers, boardPosts, events, messages, onlineParticipantIds, participants, pointsByParticipant, questions, quiz, roster, uploadMarks])
+  }, [answers, audioMarks, boardPosts, events, groupState, messages, onlineParticipantIds, participants, pointsByParticipant, questions, quiz, roster, uploadMarks])
 
   const sortedRows = useMemo(() => {
     const scored = rows.some((row) => (row.participation?.score || 0) > 0)
@@ -287,6 +314,10 @@ export function RosterPage() {
       // and someone on the list who never turned up sinks furthest.
       if (a.online !== b.online) return a.online ? -1 : 1
       if (Boolean(a.participation) !== Boolean(b.participation)) return a.participation ? -1 : 1
+      if (sort === 'group') {
+        const groupOrder = (a.group?.order ?? Number.MAX_SAFE_INTEGER) - (b.group?.order ?? Number.MAX_SAFE_INTEGER)
+        return groupOrder || a.name.localeCompare(b.name, 'zh-Hant')
+      }
       if (sort === 'name') return a.name.localeCompare(b.name, 'zh-Hant')
       if (sort === 'joined') {
         const left = a.participation?.participant.joined_at || ''
@@ -304,6 +335,9 @@ export function RosterPage() {
   const raisedCount = sortedRows.filter((row) => row.participation?.participant.hand_raised_at).length
   const joinedCount = participants.length
 
+  const [groupAwards, setGroupAwards] = useState<Record<string, string> | null>(null)
+  const awardRequest = useRef<string | null>(null)
+
   async function callPresenter(body: Record<string, unknown>, failure: string) {
     const presenterToken = getPresenterToken(sessionId)
     if (!presenterToken) { setError('這個場次沒有講者操作權限。'); return false }
@@ -318,6 +352,34 @@ export function RosterPage() {
     } catch (caught) {
       setError(caught instanceof Error && caught.message ? caught.message : failure)
       return false
+    }
+  }
+
+  async function awardGroups() {
+    const awards = Object.fromEntries((groupState?.groups || []).flatMap(group => {
+      const value = groupAwards?.[group.id]?.trim()
+      return value ? [[group.id, Number(value)]] : []
+    }))
+    if (!Object.keys(awards).length) { setGroupAwards(null); return }
+    awardRequest.current ??= crypto.randomUUID()
+    setBusyId('group-awards')
+    try {
+      if (await callPresenter({ action: 'award_group_points', requestId: awardRequest.current, awards }, '分組加分失敗。')) {
+        awardRequest.current = null
+        setGroupAwards(null)
+        await load()
+      }
+    } finally {
+      setBusyId('')
+    }
+  }
+
+  async function splitParticipant(participantId: string) {
+    setBusyId(participantId)
+    try {
+      if (await callPresenter({ action: 'split_participant_devices', participantId }, '拆分裝置失敗。')) await load()
+    } finally {
+      setBusyId('')
     }
   }
 
@@ -359,7 +421,7 @@ export function RosterPage() {
   }
 
   function cycleSort() {
-    setSort((current) => (current === 'engagement' ? 'name' : current === 'name' ? 'joined' : 'engagement'))
+    setSort((current) => sortModes[(sortModes.indexOf(current) + 1) % sortModes.length])
   }
 
   return (
@@ -406,13 +468,19 @@ export function RosterPage() {
             <Hand size={14} />{raisedCount}
           </button>
         )}
+        {!!groupState?.groups.length && (
+          <button className="roster-sort" type="button" aria-pressed={groupAwards !== null}
+            disabled={busyId === 'group-awards'} onClick={() => setGroupAwards(current => current ? null : {})}>
+            <Plus size={14} />分組加分
+          </button>
+        )}
         <button className="roster-sort" type="button" title="切換排序" onClick={cycleSort}>
           <ArrowDownWideNarrow size={14} />{sortLabels[sort]}
         </button>
       </div>
 
       {groupsOpen && <ManualClassroomGroups key={sessionId} sessionId={sessionId} participants={participants} onlineIds={onlineParticipantIds}
-        state={session?.classroom_groups}
+        state={groupState}
         onUpdate={groups => setSession(current => current ? { ...current, classroom_groups: groups } : current)} />}
 
       {activeQuestion && (
@@ -420,7 +488,27 @@ export function RosterPage() {
       )}
       {error && <p className="error roster-error">{error}</p>}
 
-      {sortedRows.length ? (
+      {groupAwards && groupState?.groups.length ? (
+        <form onSubmit={event => { event.preventDefault(); void awardGroups() }}>
+          <ol className="roster-list">
+            {groupState.groups.map(group => (
+              <li className="roster-row" key={group.id}>
+                <label className="roster-name" htmlFor={'group-award-' + group.id}>{group.icon} {group.name}</label>
+                <input className="roster-group-award" id={'group-award-' + group.id} type="number" min={1} max={2147483647}
+                  step={1} placeholder="加分" disabled={busyId === 'group-awards'} value={groupAwards[group.id] ?? ''}
+                  onChange={event => {
+                    awardRequest.current = null
+                    setGroupAwards({ ...groupAwards, [group.id]: event.target.value })
+                  }} />
+              </li>
+            ))}
+          </ol>
+          <div className="modal-actions">
+            <button className="roster-sort" type="button" disabled={busyId === 'group-awards'} onClick={() => setGroupAwards(null)}>取消</button>
+            <button type="submit" disabled={busyId === 'group-awards'}>確認加分</button>
+          </div>
+        </form>
+      ) : sortedRows.length ? (
         <ol className="roster-list">
           {sortedRows.map((row) => {
             const participation = row.participation
@@ -456,6 +544,19 @@ export function RosterPage() {
                 )}
                 <span className="roster-name">
                   {row.name}
+                  {participation && splitDeviceNumbers.has(participation.participant.id) && (
+                    <span className="roster-tag is-quiet">{splitDeviceNumbers.get(participation.participant.id)}</span>
+                  )}
+                  {(participation?.participant.device_count ?? 1) > 1 && participation && (
+                    <button className="roster-device-link" type="button" disabled={busy}
+                      title="已合併多個裝置，按一下拆分" aria-label={'拆分 ' + row.name + ' 的裝置'}
+                      onClick={() => void splitParticipant(participation.participant.id)}><Link2 size={15} /></button>
+                  )}
+                  {row.group && (
+                    <span role="img" aria-label={`組別：${row.group.name}`} title={row.group.name}>
+                      {row.group.icon}
+                    </span>
+                  )}
                   {/* A green tick means this line on the class list was claimed by
                       somebody who actually joined — the one thing a teacher is
                       scanning for when they take attendance. */}
@@ -491,6 +592,7 @@ export function RosterPage() {
                         `答對 ${participation.correctCount}`,
                         `彈幕 ${participation.messageCount}`,
                         `搶答 ${participation.quickCount}`,
+                        participation.audioScore !== null ? `錄音作答 ${participation.audioScore} 分` : '',
                         participation.uploadScore !== null ? `上傳作答 ${participation.uploadScore} 分` : '',
                         row.points > 0 ? `老師加分 +${row.points}` : '',
                       ].filter(Boolean).join('．')}

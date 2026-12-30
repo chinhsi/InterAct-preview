@@ -35,3 +35,5 @@ enable_anonymous_sign_ins = true
 
 [auth.rate_limit]
 anonymous_users = 500
+[functions.backend-update-status]
+verify_jwt = false

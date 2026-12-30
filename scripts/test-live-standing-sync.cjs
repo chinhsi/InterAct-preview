@@ -78,6 +78,29 @@ async function main() {
   const hookClock = clock()
   const snapshots = load('src/lib/realtimeSnapshot.ts', hookClock.globals)
   const participation = load('src/lib/participation.ts', hookClock.globals)
+  const joinedAt = '2026-10-09T05:00:00Z'
+  const learner = { id: 'badge', joined_at: joinedAt, last_seen_at: '2026-10-09T05:59:45Z',
+    unfocused_ms: 595_000, focus_streak_ms: 600_000 }
+  const finished = [1, 2, 3].map(i => ({ id: `badge-${i}`, type: 'poll', status: 'stopped' }))
+  const answered = finished.map((question, i) => ({ question_id: question.id, participant_id: learner.id,
+    is_correct: null, submitted_at: `2026-10-09T05:59:0${i}Z` }))
+  const badgeInput = { participants: [learner], questions: finished, answers: answered, messages: [], quizAttempts: [] }
+  const beforeDispatch = participation.participationRows(badgeInput)[0]
+  assert(beforeDispatch.badges.some(badge => badge.key === 'perfect'))
+  assert(beforeDispatch.badges.some(badge => badge.key === 'focused'))
+  const justDispatched = { id: 'new', type: 'poll', status: 'active' }
+  const duringQuestion = participation.participationRows({ ...badgeInput, questions: [...finished, justDispatched] })[0]
+  assert.equal(duringQuestion.score, beforeDispatch.score, 'A just-dispatched unanswered question must not remove an earned badge')
+  const afterHeartbeat = participation.participationRows({ ...badgeInput,
+    participants: [{ ...learner, last_seen_at: '2026-10-09T06:00:00Z' }] })[0]
+  assert.equal(afterHeartbeat.score, beforeDispatch.score, 'A normal heartbeat must not change points near the absence threshold')
+  const afterClass = participation.participationRows({ ...badgeInput, endedAt: '2026-10-09T06:00:00Z' })[0]
+  assert(!afterClass.badges.some(badge => badge.key === 'focused'), 'Confirmed end-of-class absence is included in final scoring')
+  const ungradedSurvey = { id: 'survey', type: 'custom_quiz', status: 'stopped' }
+  const surveyMarker = { question_id: 'survey', participant_id: learner.id, answer_text: '[問卷已送出]',
+    is_correct: null, submitted_at: '2026-10-09T05:59:10Z' }
+  assert.equal(participation.participationRows({ ...badgeInput, questions: [...finished, ungradedSurvey],
+    answers: [...answered, surveyMarker] })[0].score, beforeDispatch.score, 'Survey submission must not earn temporary points while quiz data refreshes')
   const db = {
     participants: Array.from({ length: 145 }, (_, i) => ({ id: `p${i}`, session_id: 'class', name: `test${i}`, joined_at: '2026-10-09T06:00:00Z', last_seen_at: '2026-10-09T06:00:00Z', hand_raised_at: null })),
     questions: [{ id: 'q', session_id: 'class', type: 'multiple_choice', status: 'active' }],
@@ -85,6 +108,7 @@ async function main() {
   }
   const bindings = []; const sent = []; const cleanups = []; const intervals = []; const listeners = new Map()
   let quizAttempts = []
+  let audioMarks = []
   let reads = 0; let privateReads = 0; let failReads = false; let failPrivate = false; let subscribed; let sendStatus = 'ok'
   const channel = {
     on(type, filter, callback) { bindings.push({ type, filter, callback }); return this },
@@ -95,15 +119,15 @@ async function main() {
     channel: (_topic, options) => { assert.equal(options?.config?.broadcast?.ack, true, 'Score broadcasts require server acknowledgement'); return channel }, removeChannel: () => {},
     from(table) {
       reads++
-      const query = { select() { return this }, eq() { return this }, order() { return this }, limit() { return this },
-        then(resolve) { return Promise.resolve({ data: db[table], error: failReads ? new Error('offline fixture') : null }).then(resolve) } }
+      const query = { select() { return this }, eq() { return this }, order() { return this },
+        range(start, end) { return Promise.resolve({ data: db[table].slice(start, end + 1), error: failReads ? new Error('offline fixture') : null }) } }
       return query
     },
     functions: { async invoke(_name, options) {
       privateReads++
       const action = options.body.action
       if (failPrivate) return { data: null, error: new Error('private source unavailable') }
-      return { data: action.includes('quiz') ? { attempts: quizAttempts } : action.includes('board') ? { posts: [] } : { responses: [] }, error: null }
+      return { data: action.includes('quiz') ? { attempts: quizAttempts } : action.includes('board') ? { posts: [] } : { responses: action.includes('audio') ? audioMarks : [] }, error: null }
     } },
   }
   const api = load('src/lib/standings.ts', {
@@ -119,7 +143,7 @@ async function main() {
     groups: [{id:'a'},{id:'b'}], members:{p0:'a',p1:'a',p2:'b'},
   })
   await hookClock.tick(350); await hookClock.tick(1000)
-  assert.equal(reads, 6); assert.equal(privateReads, 3)
+  assert.equal(reads, 6); assert.equal(privateReads, 4)
   const initialScore = sent.at(-1).payload.rows.find(row => row.id === 'p0').score
   const emit = (table, eventType, row) => bindings.find(binding => binding.type === 'postgres_changes' && binding.filter.table === table).callback({ eventType, new: eventType === 'DELETE' ? {} : row, old: eventType === 'DELETE' ? row : {} })
   for (let i = 0; i < 145; i++) {
@@ -136,7 +160,7 @@ async function main() {
   assert.equal(groupsAfterAward.find(row => row.id === 'p0').group.total, 2)
   assert.equal(groupsAfterAward.find(row => row.id === 'p3').group, undefined)
   assert.equal(reads, 6, 'awarding the whole class must do zero extra database reads')
-  assert.equal(privateReads, 3)
+  assert.equal(privateReads, 4)
   const beforeUnchanged = sent.length
   emit('participants', 'UPDATE', db.participants[0])
   await hookClock.tick(1000)
@@ -150,7 +174,7 @@ async function main() {
   assert.equal(reads, 6)
   bindings.find(binding => binding.type === 'broadcast' && binding.filter.event === 'score_sources_changed').callback({ payload: { source: 'quiz' } })
   await hookClock.tick(1000)
-  assert.equal(privateReads, 4, 'answer-key corrections reload only the private quiz source')
+  assert.equal(privateReads, 5, 'answer-key corrections reload only the private quiz source')
   assert.equal(reads, 6)
   failReads = true
   const beforeFailure = sent.length
@@ -190,6 +214,22 @@ async function main() {
   assert.equal(sent.at(-1).payload.rows.find(row => row.id === 'p0').score, withPrivateScore,
     'Failed private reads must retain an already awarded quiz score, not erase it')
   failPrivate = false; await hookClock.tick(5000)
+  audioMarks = [{ question_id: 'spoken', participant_id: 'p0', submitted_at: '2026-10-09T06:00:01Z', score: 80, analysis_status: 'success' }]
+  const scoresChanged = bindings.find(binding => binding.filter.event === 'score_sources_changed').callback
+  scoresChanged({ payload: { source: 'audio' } })
+  await hookClock.tick(1000)
+  assert.equal(sent.at(-1).payload.rows.find(row => row.id === 'p0').score, withPrivateScore + 16,
+    'A manual audio score must add its weighted points without a separate answers event')
+  const withAudioScore = sent.at(-1).payload.rows.find(row => row.id === 'p0').score
+  const hotspot = { id: 'hotspot', session_id: 'class', type: 'hotspot', status: 'active', hotspot_live: true }
+  db.questions.push(hotspot)
+  db.answers.push(...['p0', 'p1'].map(participant_id => ({ id: 'pin-' + participant_id, participant_id,
+    session_id: 'class', question_id: hotspot.id, round: 1, hotspot_score: 2, is_correct: null, submitted_at: '2026-10-09T06:00:02Z' })))
+  const beforeHotspot = sent.at(-1).payload.rows.find(row => row.id === 'p1').score
+  scoresChanged({ payload: { source: 'hotspot' } })
+  await hookClock.tick(1000)
+  assert.equal(sent.at(-1).payload.rows.find(row => row.id === 'p0').score, withAudioScore + 2)
+  assert.equal(sent.at(-1).payload.rows.find(row => row.id === 'p1').score, beforeHotspot + 2)
   sendStatus = 'timed out'
   const transportMessage = { id: 'transport-retry', session_id: 'class', participant_id: 'p0' }
   db.messages.push(transportMessage); emit('messages', 'INSERT', transportMessage)
@@ -198,6 +238,15 @@ async function main() {
   sendStatus = 'ok'
   await hookClock.tick(1600)
   assert(sent.length > failedSendCount, 'A failed score send retries without waiting for the next student action')
+  db.participant_points = Array.from({ length: 1001 }, (_, index) => ({
+    id: `long-class-${index}`, participant_id: index === 1000 ? 'p0' : 'p1', points: 1,
+  }))
+  const beforeLongRefresh = reads
+  intervals[0]()
+  await hookClock.tick(2000)
+  assert.equal(reads, beforeLongRefresh + 8, 'A 1,001-row score source must use three pages')
+  assert.equal(sent.at(-1).payload.rows.find(row => row.id === 'p0').score,
+    withAudioScore + 5, 'The last-page award must survive reconciliation')
   cleanups.forEach(cleanup => cleanup())
   assert.equal(listeners.size, 0)
 
@@ -209,9 +258,11 @@ async function main() {
   ownApi.useMyStanding('class', 'p0', () => handSyncs++)
   const scores = ownBindings.find(binding => binding.filter.event === 'standings').callback
   scores({ payload: actualStandingPayload })
-  assert.equal(ownUpdates.at(-1).score, rosterScore, 'Actual presenter payload must reach the student standing hook')
-  scores({ payload: { sentAt: Date.now() + 200, rows: [{ id: 'p0', score: 12 }] } })
-  scores({ payload: { sentAt: 100, rows: [{ id: 'p0', score: 3 }] } })
+  assert.equal(ownUpdates.at(-1).row.score, rosterScore, 'Actual presenter payload must reach the student standing hook')
+  scores({ payload: { sentAt: Date.now() + 300, rows: [{ id: 'another-student', score: 40, badges: [] }] } })
+  assert.equal(ownUpdates.length, 1, 'A partial broadcast cannot clear the current score')
+  scores({ payload: { sentAt: Date.now() + 200, rows: [{ id: 'p0', score: 12, badges: [] }] } })
+  scores({ payload: { sentAt: 100, rows: [{ id: 'p0', score: 3, badges: [] }] } })
   assert.equal(ownUpdates.length, 2, 'out-of-order broadcasts cannot roll back scores')
   const hands = ownBindings.find(binding => binding.filter.event === 'hands_lowered').callback
   hands({ payload: { participantId: 'another-student' } }); assert.equal(handSyncs, 0)

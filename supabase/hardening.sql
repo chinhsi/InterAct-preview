@@ -200,3 +200,12 @@ drop policy if exists "members read dispatched quizzes" on interact.quizzes;
 drop policy if exists "members read dispatched quiz items" on interact.quiz_items;
 
 notify pgrst, 'reload schema';
+
+-- Newly added live hotspot records must keep the same classroom boundary as
+-- the question and answer records, even when upstream recreates permissive RLS.
+drop policy if exists "members only: hotspot pins" on interact.hotspot_pins;
+create policy "members only: hotspot pins" on interact.hotspot_pins as restrictive for select
+to anon, authenticated using (interact.interact_member_of(session_id));
+drop policy if exists "members only: hotspot scorecards" on interact.hotspot_scorecards;
+create policy "members only: hotspot scorecards" on interact.hotspot_scorecards as restrictive for select
+to anon, authenticated using (interact.interact_member_of(session_id));

@@ -4,10 +4,11 @@ import { ArrowRight, DoorClosed, FileChartColumn, ListRestart, LoaderCircle, Set
 import { useLocation, useNavigate } from 'react-router-dom'
 import { ConfirmDialog } from '../components/ConfirmDialog'
 import { SetupNotice } from '../components/SetupNotice'
+import { AppUpdates } from '../components/AppUpdates'
 import { BackendSetup } from '../components/BackendSetup'
 import { getPresenterToken, savePresenterToken } from '../lib/presenterAuth'
 import { hasOwnerKey } from '../lib/ownerKey'
-import { deleteManagedSession, endManagedSession, listManagedSessions } from '../lib/presenterSessions'
+import { deleteManagedSession, endManagedSession, listManagedSessions, resumeManagedSession } from '../lib/presenterSessions'
 import type { ManagedSession } from '../lib/presenterSessions'
 import { isSupabaseConfigured, requireSupabase } from '../lib/supabase'
 
@@ -97,9 +98,18 @@ export function PresenterNewPage() {
     void openManagement()
   }, [location.state, navigate])
 
-  function rejoinSession(session: ManagedSession) {
+  async function rejoinSession(session: ManagedSession) {
     if (session.status !== 'active') return
-    navigate(`/presenter/${session.id}`)
+    setManagementBusy(true)
+    setManagementError('')
+    try {
+      await resumeManagedSession(session.id)
+      navigate(`/presenter/${session.id}`)
+    } catch (err) {
+      setManagementError(err instanceof Error ? err.message : '無法接手這個場次。')
+    } finally {
+      setManagementBusy(false)
+    }
   }
 
   async function runPendingAction() {
@@ -147,7 +157,7 @@ export function PresenterNewPage() {
         <div className="managed-session-actions">
           {session.status === 'active' ? (
             <>
-              <button type="button" onClick={() => rejoinSession(session)} disabled={managementBusy}>
+              <button type="button" onClick={() => void rejoinSession(session)} disabled={managementBusy}>
                 <LogIn size={17} />重新加入場次
               </button>
               <button className="ghost-button" type="button" onClick={() => setPendingAction({ type: 'end', session })} disabled={managementBusy}>
@@ -189,11 +199,14 @@ export function PresenterNewPage() {
         <button className="ghost-button manage-sessions-button" disabled={busy} type="button" onClick={() => setSystemSetupOpen(true)}>
           <Settings size={18} />系統設定
         </button>
-        <p className="app-credit">
-          <a href="https://interact.ehuayu.org/about" rel="noopener noreferrer" target="_blank">InterAct</a>
-          {' | Designed and Developed by '}
-          <a href="https://www.facebook.com/lienyujen/" rel="noreferrer" target="_blank">Yujen Lien</a>
-        </p>
+        <footer className="app-credit-footer">
+          <p className="app-credit">
+            <a href="https://interact.ehuayu.org/about" rel="noopener noreferrer" target="_blank">InterAct</a>
+            {' | Designed and Developed by '}
+            <a href="https://www.facebook.com/lienyujen/" rel="noreferrer" target="_blank">Yujen Lien</a>
+          </p>
+          <AppUpdates />
+        </footer>
       </form>
       {/* Reachable after setup too, so keys can be added or the project changed
           without having to clear the configuration first. */}
