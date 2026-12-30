@@ -161,6 +161,17 @@ async function main() {
   assert.equal((await query("select has_function_privilege('anon','interact.begin_question_attempt(uuid,uuid,uuid,integer)','execute') as allowed"))[0].allowed,false)
   assert.equal((await query("select has_table_privilege('authenticated','interact.question_attempts','insert') as allowed"))[0].allowed,false)
   pass('attempts are read-scoped and every mutation RPC remains server-only')
+  const board = await make('board',null,null)
+  await query('update interact.questions set timing_version=0 where id=$1',[board.id])
+  const repeatedBoard = (await query('select interact.repeat_assignment($1,$2,$3) q',[sid,board.id,crypto.randomUUID()]))[0].q
+  assert.equal((await query('select status from interact.questions where id=$1',[board.id]))[0].status,'stopped')
+  assert.equal(repeatedBoard.status,'active')
+  pass('repeating a discussion board closes its previous round while opening the new one')
+  await query("update interact.participants set removed_at=clock_timestamp() where id=$1",[pid])
+  const removedRows = await asStudent(uid,()=>query('select id from interact.sessions where id=$1',[sid]))
+  assert.equal(removedRows.length,0)
+  await assert.rejects(asStudent(uid,()=>query("insert into interact.messages(session_id,participant_id,participant_name,content) values($1,$2,'Local learner','removed')",[sid,pid])),/row-level security/)
+  pass('removing a participant immediately revokes direct classroom reads and message inserts')
   await db.close()
   console.log(`${checks} real PostgreSQL checks passed (PGlite; one connection, not a contention benchmark).`)
 }

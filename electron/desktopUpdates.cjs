@@ -93,7 +93,9 @@ function registerDesktopUpdates({ app, ipcMain, shell, assetPrefix, portable, fr
   const version = app.getVersion()
   const extension = process.platform === 'win32' ? 'zip' : process.platform === 'darwin' ? 'dmg' : ''
   const name = assetPrefix
-  const supported = Boolean(false && app.isPackaged && name && extension && !portable)
+  // This fork requires its matching interact schema and verified-Auth backend.
+  const customBackendBuild = true
+  const supported = Boolean(!customBackendBuild && app.isPackaged && name && extension && !portable)
   let selected = null
   let busy = false
 

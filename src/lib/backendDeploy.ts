@@ -109,7 +109,7 @@ export async function deployFunction(ref: string, token: string, slug: string) {
 // live — the schema then appears to apply while creating no buckets at all.
 async function elevate(ref: string, token: string) {
   try {
-    await call({ path: `/v1/projects/${ref}/cli/login-role`, method: 'POST', token, json: {} })
+    await call({ path: `/v1/projects/${ref}/cli/login-role`, method: 'POST', token, json: { read_only: false } })
   } catch {
     // Older projects may not offer it; the query below still reports any failure.
   }

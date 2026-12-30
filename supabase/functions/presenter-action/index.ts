@@ -1403,7 +1403,9 @@ Deno.serve(async (req) => {
           screenshot_id: screenshotId,
           ...groupAudience,
           type,
-          timing_version: timedTypes.has(type) ? 1 : 0,
+          // Live pins have their own lock/release protocol; keep that path
+          // outside per-student answer collection.
+          timing_version: timedTypes.has(type) && !(type === 'hotspot' && input.liveHotspot === true) ? 1 : 0,
           status: writtenGrading ? 'draft' : type === 'camera_poll' ? 'stopped' : 'active',
           ...(writtenGrading ? { written_grading: true } : {}),
           title: titles[type],

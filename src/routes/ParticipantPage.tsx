@@ -1061,7 +1061,7 @@ export function ParticipantPage() {
           />
         ))}
         {/* Files stay downloadable after class until the presenter deletes the session. */}
-        <ParticipantSharedFiles locale={locale} sessionId={sessionId} live={false} />
+        <ParticipantSharedFiles participantId={participant?.id || ''} participantToken={participantToken || ''} locale={locale} sessionId={sessionId} live={false} />
         <ParticipantQuestionHistory
           analyses={questionAnalyses}
           answers={historyAnswers}
@@ -1199,7 +1199,7 @@ export function ParticipantPage() {
           locale={locale}
         />
       )}
-      <ParticipantSharedFiles locale={locale} sessionId={sessionId} />
+      <ParticipantSharedFiles participantId={participant?.id || ''} participantToken={participantToken || ''} locale={locale} sessionId={sessionId} />
       {(question?.type === 'file_upload' || question?.type === 'drawing') && participant && participantToken && (
         <ParticipantFileUpload
           active={question.status === 'active'}

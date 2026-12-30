@@ -170,7 +170,7 @@ Deno.serve(async (req) => {
           .limit(1)
           .maybeSingle()
         if (takenError) throw takenError
-        const storedDeviceId = taken ? `${deviceId.slice(0, 160)}~${authUid.slice(0, 8)}` : deviceId
+        const storedDeviceId = taken ? `${deviceId.slice(0, 160)}~${authUid}` : deviceId
         const { data, error } = await supabase
           .from('participants')
           .insert({ session_id: session.id, name, device_id: storedDeviceId, auth_uid: authUid })
@@ -188,7 +188,7 @@ Deno.serve(async (req) => {
       // Device IDs are client supplied. Scope them by verified Auth identity so
       // entering another student name or copying a device ID cannot adopt them.
       const { error: deviceError } = await supabase.from('participant_devices').upsert({
-        session_id: session.id, device_id: `${deviceId.slice(0, 160)}~${authUid.slice(0, 8)}`,
+        session_id: session.id, device_id: `${deviceId.slice(0, 160)}~${authUid}`,
         participant_id: participant.id, token_hash: tokenHash,
       })
       if (deviceError) throw deviceError
@@ -200,6 +200,8 @@ Deno.serve(async (req) => {
     const participantToken = typeof input.participantToken === 'string' ? input.participantToken : ''
 
     if (action === 'get_shared_file_download') {
+      const participant = await verifyParticipant(supabase, sessionId, participantId, participantToken)
+      if (!participant) return jsonResponse({ message: '學員權限失效，請重新加入。' }, 403)
       if (!validUuid(sessionId) || !validUuid(input.fileId)) return jsonResponse({ message: '檔案資料不正確。' }, 400)
       const { data: file, error } = await supabase.from('shared_files').select('storage_bucket, storage_path, name')
         .eq('session_id', sessionId).eq('id', input.fileId).eq('downloadable', true).maybeSingle()
@@ -215,16 +217,16 @@ Deno.serve(async (req) => {
     if (['sync_device_identity', 'heartbeat'].includes(action) && validUuid(sessionId)
       && validUuid(participantId) && participantToken.length >= 32) {
       const { data: device, error } = await supabase.from('participant_devices')
-        .select('participant_id, device_id, participants!inner(removed_at, device_id)')
+        .select('participant_id, device_id, participants!inner(removed_at, device_id, auth_uid)')
         .eq('session_id', sessionId).eq('token_hash', await hashParticipantToken(participantToken))
         .maybeSingle()
       if (error) throw error
-      const owner = device?.participants as unknown as { device_id: string; removed_at: string | null } | null
+      const owner = device?.participants as unknown as { device_id: string; auth_uid: string | null; removed_at: string | null } | null
       if (device && owner && !owner.removed_at) {
         if (typeof device.participant_id === 'string' && device.participant_id !== participantId) {
           return jsonResponse({ replacementParticipantId: device.participant_id })
         }
-        if (typeof device.device_id === 'string') countUnfocused = device.device_id === owner.device_id
+        if (typeof device.device_id === 'string') countUnfocused = device.device_id === owner.device_id || (!!owner.auth_uid && device.device_id === `${owner.device_id.slice(0, 160)}~${owner.auth_uid}`)
       }
       if (action === 'sync_device_identity') return jsonResponse({ ok: true })
     }
@@ -648,6 +650,7 @@ Deno.serve(async (req) => {
         round: timingAttempt?.round ?? question.answer_round,
       }).select('*').maybeSingle()
       if (insertError) {
+        if (insertError.code === 'P0001') return jsonResponse({ message: insertError.message }, 409)
         if (insertError.code === '23505') return jsonResponse({ message: '這一輪你已經作答過了。' }, 409)
         throw insertError
       }
@@ -843,12 +846,12 @@ Deno.serve(async (req) => {
       const questionId = typeof input.questionId === 'string' ? input.questionId : ''
       if (!validUuid(questionId)) return jsonResponse({ message: '題目資料不正確。' }, 400)
       const { data: question, error: questionError } = await supabase.from('questions')
-        .select('id, type, status, target_participant_ids').eq('id', questionId).eq('session_id', sessionId).maybeSingle()
+        .select('id, type, status, target_participant_ids, timing_version, collection_sealed_at').eq('id', questionId).eq('session_id', sessionId).maybeSingle()
       if (questionError) throw questionError
       if (!question) return jsonResponse({ message: '找不到這一題。' }, 404)
       if (question.target_participant_ids && !question.target_participant_ids.includes(participantId)) return jsonResponse({ message: '這一題沒有派送給你。' }, 403)
       // While it is still open the key is still the answer.
-      if (question.status === 'active') return jsonResponse({ correctValues: [] })
+      if (question.status === 'active' || (question.timing_version === 1 && !question.collection_sealed_at)) return jsonResponse({ correctValues: [] })
       const { data, error } = await supabase.from('question_keys')
         .select('correct_values').eq('question_id', questionId).eq('session_id', sessionId).maybeSingle()
       if (error) throw error

@@ -10,6 +10,8 @@ import { createCoalescedLoader } from '../lib/coalescedLoad'
 import type { FileAnalysis, FileAnalysisStatus, SharedFile } from '../types'
 
 type Props = {
+  participantId: string
+  participantToken: string
   sessionId: string
   locale: ParticipantLocale
   live?: boolean
@@ -22,7 +24,7 @@ function formatSize(bytes: number) {
 }
 
 
-export function ParticipantSharedFiles({ sessionId, locale, live = true }: Props) {
+export function ParticipantSharedFiles({ sessionId, participantId, participantToken, locale, live = true }: Props) {
   const visible = usePageVisibility()
   const [files, setFiles] = useState<Array<Pick<SharedFile, 'id' | 'name' | 'file_size'>>>([])
   const [downloadError, setDownloadError] = useState(false)
@@ -33,7 +35,7 @@ export function ParticipantSharedFiles({ sessionId, locale, live = true }: Props
     setDownloadError(false)
     try {
       const { data, error } = await requireSupabase().functions.invoke('participant-action', {
-        body: { action: 'get_shared_file_download', sessionId, fileId },
+        body: { action: 'get_shared_file_download', sessionId, participantId, participantToken, fileId },
       })
       if (error || !data?.url) throw error || new Error('Download URL missing')
       const link = document.createElement('a')

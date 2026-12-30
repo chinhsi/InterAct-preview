@@ -44,7 +44,7 @@ as $$
     exists (select 1 from interact.presenter_uids where uid = auth.uid())
     or exists (
       select 1 from interact.participants
-      where session_id = target_session and auth_uid = auth.uid()
+      where session_id = target_session and auth_uid = auth.uid() and removed_at is null
     )
   );
 $$;
@@ -58,7 +58,7 @@ set search_path = public
 as $$
   select auth.uid() is not null and exists (
     select 1 from interact.participants
-    where id = target_participant and auth_uid = auth.uid()
+    where id = target_participant and auth_uid = auth.uid() and removed_at is null
   );
 $$;
 
@@ -205,7 +205,13 @@ notify pgrst, 'reload schema';
 -- the question and answer records, even when upstream recreates permissive RLS.
 drop policy if exists "members only: hotspot pins" on interact.hotspot_pins;
 create policy "members only: hotspot pins" on interact.hotspot_pins as restrictive for select
-to anon, authenticated using (interact.interact_member_of(session_id));
+to anon, authenticated using (exists (
+  select 1 from interact.questions q where q.id = hotspot_pins.question_id
+    and interact.interact_member_of(q.session_id)
+));
 drop policy if exists "members only: hotspot scorecards" on interact.hotspot_scorecards;
 create policy "members only: hotspot scorecards" on interact.hotspot_scorecards as restrictive for select
-to anon, authenticated using (interact.interact_member_of(session_id));
+to anon, authenticated using (exists (
+  select 1 from interact.questions q where q.id = hotspot_scorecards.question_id
+    and interact.interact_member_of(q.session_id)
+));

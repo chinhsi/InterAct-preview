@@ -89,7 +89,7 @@ async function main() {
   const schema = fs.readFileSync('supabase/schema.sql', 'utf8').replaceAll('\r','')
   // The self-host schema inlines the later pause migration into grouped repeats.
   const prePauseSchema = schema
-    .replace('alter table public.questions add column if not exists hotspot_pins_paused boolean not null default false;\n', '')
+    .replace('alter table interact.questions add column if not exists hotspot_pins_paused boolean not null default false;\n', '')
     .replace('  q.hotspot_pins_paused:=false;\n', '')
   for (const migration of [sql.replace("and (type<>'board' or source.type='board');", "and type<>'board';"), boardsSql, writtenSql, groupedSql, groupsSql]) {
     assert.ok(prePauseSchema.includes(migration.replaceAll('\r','').trim()))
@@ -97,7 +97,7 @@ async function main() {
   const pauseSql = fs.readFileSync('supabase/migrations/20261222154748_pause_live_hotspot_pins.sql', 'utf8').replaceAll('\r','')
   assert.ok(schema.includes(pauseSql.split('\n')[0]))
   for (const name of ['repeat_assignment', 'save_hotspot_pins']) {
-    const signature = `create or replace function public.${name}(`
+    const signature = `create or replace function interact.${name}(`
     const start = pauseSql.indexOf(signature)
     const end = pauseSql.indexOf('$$;', start) + 3
     assert.ok(start >= 0 && end > start)
